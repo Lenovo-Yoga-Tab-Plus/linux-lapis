@@ -13,12 +13,11 @@
 #include <linux/completion.h>
 #include <linux/etherdevice.h>
 #include <linux/gpio/consumer.h>
-#include <linux/gpio/machine.h>
+#include <linux/interrupt.h>
 #include <linux/input.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
@@ -89,7 +88,9 @@ struct tb_pen {
 	struct device *dev;
 	struct pmic_glink_client *glink;
 	struct power_supply *psy;
+	struct input_dev *idev;
 	struct gpio_desc *enable;
+	struct gpio_descs *hall_gpios;
 
 	struct mutex lock;		/* serialises requests and pen state */
 	spinlock_t ack_lock;		/* protects the fields up to "halls" */
@@ -112,9 +113,7 @@ struct tb_pen {
 	int last_error;
 };
 
-static struct platform_device *pen_device;
 static struct tb_pen *pen_instance;
-static int pen_probe_result = -ENODEV;
 
 static bool charge = true;
 
@@ -515,129 +514,104 @@ static struct attribute *pen_attrs[] = {
 };
 ATTRIBUTE_GROUPS(pen);
 
-/* The Hall switches belong to gpio-keys; follow their switch events. */
-static void pen_hall_update(struct tb_pen *pen, unsigned int code, int value)
+/*
+ * Hall magnets are owned by this driver (hall-gpios). Either asserted
+ * line means the pen is on the dock. gpio-keys keeps SW_LID for the
+ * keyboard cover on TLMM 200 and must not steal these pins.
+ */
+static void pen_hall_scan(struct tb_pen *pen)
 {
-	unsigned long bit, flags;
+	unsigned long halls = 0, flags;
+	unsigned int i;
+	int value;
+	bool err = false;
 
-	if (code == SW_PEN_INSERTED)
-		bit = PEN_HALL_1;
-	else if (code == SW_LID)
-		bit = PEN_HALL_2;
-	else
+	if (!pen->hall_gpios)
+		return;
+
+	for (i = 0; i < pen->hall_gpios->ndescs; i++) {
+		value = gpiod_get_value_cansleep(pen->hall_gpios->desc[i]);
+		if (value < 0) {
+			dev_err_ratelimited(pen->dev,
+					    "hall%d read failed: %d\n",
+					    i, value);
+			err = true;
+			break;
+		}
+		if (value)
+			halls |= BIT(i);
+	}
+
+	/* Keep the previous mask if any GPIO read failed. */
+	if (err)
 		return;
 
 	spin_lock_irqsave(&pen->ack_lock, flags);
-	if (value)
-		pen->halls |= bit;
-	else
-		pen->halls &= ~bit;
+	pen->halls = halls;
 	if (!pen->stopping)
 		queue_work(system_dfl_wq, &pen->dock_work);
 	spin_unlock_irqrestore(&pen->ack_lock, flags);
+
+	if (pen->idev) {
+		input_report_switch(pen->idev, SW_PEN_INSERTED, !!halls);
+		input_sync(pen->idev);
+	}
 }
 
-static void pen_input_event(struct input_handle *handle, unsigned int type,
-			    unsigned int code, int value)
+static irqreturn_t pen_hall_irq(int irq, void *data)
 {
-	if (type == EV_SW)
-		pen_hall_update(handle->handler->private, code, value);
+	pen_hall_scan(data);
+	return IRQ_HANDLED;
 }
 
-static bool pen_input_match(struct input_handler *handler,
-			    struct input_dev *dev)
+static int pen_setup_halls(struct tb_pen *pen)
 {
-	return dev->name && !strcmp(dev->name, "gpio-keys");
-}
+	struct device *dev = pen->dev;
+	struct gpio_descs *halls;
+	struct input_dev *idev;
+	int i, irq, ret;
 
-static int pen_input_connect(struct input_handler *handler,
-			     struct input_dev *dev,
-			     const struct input_device_id *id)
-{
-	struct tb_pen *pen = handler->private;
-	struct input_handle *handle;
-	bool hall1, hall2;
-	int ret;
+	halls = devm_gpiod_get_array(dev, "hall", GPIOD_IN);
+	if (IS_ERR(halls))
+		return dev_err_probe(dev, PTR_ERR(halls), "hall GPIOs\n");
+	pen->hall_gpios = halls;
 
-	handle = kzalloc_obj(*handle);
-	if (!handle)
+	for (i = 0; i < halls->ndescs; i++) {
+		irq = gpiod_to_irq(halls->desc[i]);
+		if (irq < 0)
+			return dev_err_probe(dev, irq, "hall%d irq\n", i);
+		ret = devm_request_threaded_irq(dev, irq, NULL, pen_hall_irq,
+						IRQF_ONESHOT |
+						IRQF_TRIGGER_RISING |
+						IRQF_TRIGGER_FALLING,
+						"tb520fu-pen-hall", pen);
+		if (ret)
+			return dev_err_probe(dev, ret, "hall%d request\n", i);
+	}
+
+	idev = devm_input_allocate_device(dev);
+	if (!idev)
 		return -ENOMEM;
-	handle->dev = dev;
-	handle->handler = handler;
-	handle->name = PEN_NAME;
-
-	ret = input_register_handle(handle);
+	idev->name = "Lenovo Tab Pen Dock";
+	idev->phys = "tb520fu-pen/input0";
+	idev->id.bustype = BUS_HOST;
+	idev->id.vendor = 0x17ef;
+	idev->id.product = 0x520f;
+	input_set_capability(idev, EV_SW, SW_PEN_INSERTED);
+	ret = input_register_device(idev);
 	if (ret)
-		goto free_handle;
-	ret = input_open_device(handle);
-	if (ret)
-		goto unregister_handle;
+		return ret;
+	pen->idev = idev;
 
-	spin_lock_irq(&dev->event_lock);
-	hall1 = test_bit(SW_PEN_INSERTED, dev->sw);
-	hall2 = test_bit(SW_LID, dev->swbit) && test_bit(SW_LID, dev->sw);
-	spin_unlock_irq(&dev->event_lock);
-
-	pen_hall_update(pen, SW_PEN_INSERTED, hall1);
-	pen_hall_update(pen, SW_LID, hall2);
+	pen_hall_scan(pen);
 	return 0;
-
-unregister_handle:
-	input_unregister_handle(handle);
-free_handle:
-	kfree(handle);
-	return ret;
 }
 
-static void pen_input_disconnect(struct input_handle *handle)
-{
-	struct tb_pen *pen = handle->handler->private;
-
-	input_close_device(handle);
-	input_unregister_handle(handle);
-	kfree(handle);
-
-	pen_hall_update(pen, SW_PEN_INSERTED, 0);
-	pen_hall_update(pen, SW_LID, 0);
-}
-
-static const struct input_device_id pen_input_ids[] = {
-	{
-		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
-			 INPUT_DEVICE_ID_MATCH_SWBIT,
-		.evbit = { BIT_MASK(EV_SW) },
-		.swbit = { [BIT_WORD(SW_PEN_INSERTED)] =
-				BIT_MASK(SW_PEN_INSERTED) },
-	},
-	{ }
-};
-
-static struct input_handler pen_input_handler = {
-	.event = pen_input_event,
-	.match = pen_input_match,
-	.connect = pen_input_connect,
-	.disconnect = pen_input_disconnect,
-	.name = PEN_NAME,
-	.id_table = pen_input_ids,
-};
-
-static struct gpiod_lookup_table pen_gpios = {
-	.dev_id = PEN_NAME,
-	.table = {
-		GPIO_LOOKUP("f100000.pinctrl", 178, "enable", GPIO_ACTIVE_HIGH),
-		{ }
-	},
-};
-
-static int pen_setup(struct platform_device *pdev)
+static int pen_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct tb_pen *pen;
 	int ret;
-
-	if (!dev->parent || !device_is_bound(dev->parent) ||
-	    !of_device_is_compatible(dev->parent->of_node, "qcom,pmic-glink"))
-		return -ENODEV;
 
 	pen = devm_kzalloc(dev, sizeof(*pen), GFP_KERNEL);
 	if (!pen)
@@ -654,6 +628,10 @@ static int pen_setup(struct platform_device *pdev)
 	if (IS_ERR(pen->enable))
 		return dev_err_probe(dev, PTR_ERR(pen->enable), "enable GPIO\n");
 
+	ret = pen_setup_halls(pen);
+	if (ret)
+		return ret;
+
 	pen->glink = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
 						  pen_callback, pen_transport,
 						  pen);
@@ -661,20 +639,9 @@ static int pen_setup(struct platform_device *pdev)
 		return PTR_ERR(pen->glink);
 	pmic_glink_client_register(pen->glink);
 
-	pen_input_handler.private = pen;
-	ret = input_register_handler(&pen_input_handler);
-	if (ret)
-		return dev_err_probe(dev, ret, "Hall switch handler\n");
-
 	pen_instance = pen;
 	dev_info(dev, "pen dock ready\n");
 	return 0;
-}
-
-static int pen_probe(struct platform_device *pdev)
-{
-	pen_probe_result = pen_setup(pdev);
-	return pen_probe_result;
 }
 
 static void pen_stop(struct platform_device *pdev)
@@ -702,94 +669,26 @@ static void pen_stop(struct platform_device *pdev)
 static void pen_remove(struct platform_device *pdev)
 {
 	pen_instance = NULL;
-	input_unregister_handler(&pen_input_handler);
 	pen_stop(pdev);
 }
+
+static const struct of_device_id pen_of_match[] = {
+	{ .compatible = "lenovo,tb520fu-pen-charger" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, pen_of_match);
 
 static struct platform_driver pen_driver = {
 	.probe = pen_probe,
 	.remove = pen_remove,
 	.shutdown = pen_stop,
-	.prevent_deferred_probe = true,
 	.driver = {
 		.name = PEN_NAME,
-		.probe_type = PROBE_FORCE_SYNCHRONOUS,
-		.suppress_bind_attrs = true,
+		.of_match_table = pen_of_match,
 		.dev_groups = pen_groups,
 	},
 };
-
-static int __init pen_init(void)
-{
-	struct platform_device *parent;
-	struct device_node *np;
-	int ret = -ENODEV;
-
-	if (!of_machine_is_compatible("lenovo,tb520fu"))
-		return ret;
-	np = of_find_node_by_path("/pmic-glink");
-	if (!np)
-		return ret;
-	parent = of_find_device_by_node(np);
-	if (!parent)
-		goto put_node;
-	if (!device_trylock(&parent->dev)) {
-		ret = -EBUSY;
-		goto put_parent;
-	}
-	if (!device_is_bound(&parent->dev) ||
-	    !of_device_is_compatible(parent->dev.of_node, "qcom,pmic-glink"))
-		goto unlock_parent;
-	pen_device = platform_device_alloc(PEN_NAME, PLATFORM_DEVID_NONE);
-	if (!pen_device) {
-		ret = -ENOMEM;
-		goto unlock_parent;
-	}
-	pen_device->dev.parent = &parent->dev;
-	ret = platform_device_add(pen_device);
-	if (ret) {
-		platform_device_put(pen_device);
-		pen_device = NULL;
-		goto unlock_parent;
-	}
-	if (!device_link_add(&pen_device->dev, &parent->dev,
-			     DL_FLAG_AUTOPROBE_CONSUMER))
-		ret = -EINVAL;
-unlock_parent:
-	device_unlock(&parent->dev);
-put_parent:
-	put_device(&parent->dev);
-put_node:
-	of_node_put(np);
-	if (ret)
-		goto unregister_device;
-
-	gpiod_add_lookup_table(&pen_gpios);
-	ret = platform_driver_register(&pen_driver);
-	if (!ret && pen_probe_result) {
-		ret = pen_probe_result;
-		platform_driver_unregister(&pen_driver);
-	}
-	if (ret) {
-		gpiod_remove_lookup_table(&pen_gpios);
-		goto unregister_device;
-	}
-	return 0;
-
-unregister_device:
-	if (pen_device)
-		platform_device_unregister(pen_device);
-	return ret;
-}
-module_init(pen_init);
-
-static void __exit pen_exit(void)
-{
-	platform_driver_unregister(&pen_driver);
-	platform_device_unregister(pen_device);
-	gpiod_remove_lookup_table(&pen_gpios);
-}
-module_exit(pen_exit);
+module_platform_driver(pen_driver);
 
 MODULE_DESCRIPTION("Lenovo Yoga Tab Plus (TB520FU) pen dock charger");
 MODULE_LICENSE("GPL");

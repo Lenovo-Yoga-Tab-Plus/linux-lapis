@@ -438,8 +438,13 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
 
 		ret = fwnode_property_read_u32(fwnode, "reg", &port);
 		if (ret < 0) {
-			dev_err(dev, "missing reg property of %pOFn\n", fwnode);
-			return ret;
+			/*
+			 * The UCSI aux device reuses the pmic-glink OF node, so
+			 * non-connector siblings (e.g. pen-charger) appear here.
+			 * Do not use %pOFn on a fwnode_handle — that path can
+			 * take PC to 0x1 and kill deferred probe (black screen).
+			 */
+			continue;
 		}
 
 		if (port >= PMIC_GLINK_MAX_PORTS) {

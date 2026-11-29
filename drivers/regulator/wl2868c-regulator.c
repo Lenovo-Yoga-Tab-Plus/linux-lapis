@@ -28,6 +28,27 @@ static int wl2868c_enable(struct regulator_dev *rdev)
 				  WL2868C_SYS_ENABLE | rdev->desc->enable_mask);
 }
 
+static int wl2868c_disable(struct regulator_dev *rdev)
+{
+	unsigned int value;
+	int ret;
+
+	ret = regmap_update_bits(rdev->regmap, WL2868C_LDO_ENABLE,
+				 rdev->desc->enable_mask, 0);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(rdev->regmap, WL2868C_LDO_ENABLE, &value);
+	if (ret)
+		return ret;
+
+	/* Drop the chip master enable once every LDO is off. */
+	if (!(value & 0x7f))
+		return regmap_update_bits(rdev->regmap, WL2868C_LDO_ENABLE,
+					  WL2868C_SYS_ENABLE, 0);
+	return 0;
+}
+
 static int wl2868c_is_enabled(struct regulator_dev *rdev)
 {
 	unsigned int mask = WL2868C_SYS_ENABLE | rdev->desc->enable_mask;
@@ -47,7 +68,7 @@ static const struct regulator_ops wl2868c_ops = {
 	.set_voltage_sel = regulator_set_voltage_sel_regmap,
 	.get_voltage_sel = regulator_get_voltage_sel_regmap,
 	.enable = wl2868c_enable,
-	.disable = regulator_disable_regmap,
+	.disable = wl2868c_disable,
 	.is_enabled = wl2868c_is_enabled,
 };
 

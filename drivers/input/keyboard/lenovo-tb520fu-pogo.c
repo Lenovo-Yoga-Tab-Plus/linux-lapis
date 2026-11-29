@@ -21,6 +21,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pm_wakeirq.h>
 #include <linux/random.h>
 #include <linux/serdev.h>
 #include <linux/spinlock.h>
@@ -116,7 +117,9 @@ struct tbkb {
 	struct gpio_desc *power_gpio;
 	struct gpio_desc *tx_en_gpio;
 	struct gpio_desc *plug_gpio;
+	struct gpio_desc *wake_gpio;
 	int plug_irq;
+	int wake_irq;
 
 	/* Protects the input devices and connection state. */
 	struct mutex lock;
@@ -126,9 +129,11 @@ struct tbkb {
 	spinlock_t sched_lock;
 	struct input_dev *keyboard;
 	struct input_dev *touchpad;
+	struct input_dev *swdev;
 	bool connected;
 	bool stopped;
 	bool capslock;
+	bool tablet_mode;
 
 	struct work_struct connect_work;
 	struct work_struct led_work;
@@ -557,6 +562,23 @@ static const struct serdev_device_ops tbkb_serdev_ops = {
 	.write_wakeup = serdev_device_write_wakeup,
 };
 
+static void tbkb_report_tablet_mode(struct tbkb *kb, bool present)
+{
+	/*
+	 * Mutter only auto-rotates while SW_TABLET_MODE is on. A connected
+	 * pogo keyboard must clear it so libinput keeps the keys live; with
+	 * no cover the seat stays in tablet mode.
+	 */
+	bool tablet = !present;
+
+	if (!kb->swdev || kb->tablet_mode == tablet)
+		return;
+
+	kb->tablet_mode = tablet;
+	input_report_switch(kb->swdev, SW_TABLET_MODE, tablet);
+	input_sync(kb->swdev);
+}
+
 static void tbkb_plug_work(struct work_struct *work)
 {
 	struct tbkb *kb = container_of(to_delayed_work(work), struct tbkb, plug_work);
@@ -568,7 +590,10 @@ static void tbkb_plug_work(struct work_struct *work)
 		tbkb_disconnect_locked(kb);
 		mutex_unlock(&kb->lock);
 	}
-	dev_dbg(kb->dev, "cover %s\n", present ? "attached" : "detached");
+	tbkb_report_tablet_mode(kb, present);
+	dev_dbg(kb->dev, "cover %s (tablet-mode %s)\n",
+		present ? "attached" : "detached",
+		present ? "off" : "on");
 }
 
 static irqreturn_t tbkb_plug_irq(int irq, void *data)
@@ -580,6 +605,11 @@ static irqreturn_t tbkb_plug_irq(int irq, void *data)
 			mod_delayed_work(system_dfl_wq, &kb->plug_work,
 					 msecs_to_jiffies(50));
 	}
+	return IRQ_HANDLED;
+}
+
+static irqreturn_t tbkb_wake_irq(int irq, void *data)
+{
 	return IRQ_HANDLED;
 }
 
@@ -596,7 +626,38 @@ static void tbkb_cleanup(void *data)
 	tbkb_disconnect_locked(kb);
 	mutex_unlock(&kb->lock);
 	gpiod_set_value_cansleep(kb->power_gpio, 0);
+	if (kb->wake_irq > 0)
+		dev_pm_clear_wake_irq(kb->dev);
+	device_init_wakeup(kb->dev, false);
 }
+
+static int tbkb_suspend(struct device *dev)
+{
+	struct tbkb *kb = dev_get_drvdata(dev);
+
+	/*
+	 * Ask the cover MCU to keep the wake line armed, then enable the
+	 * dedicated wake IRQ (held disabled while running).
+	 */
+	if (kb->connected)
+		tbkb_set_param(kb, TBKB_PARAM_SOFT_POWER, 1);
+	if (kb->wake_irq > 0)
+		enable_irq(kb->wake_irq);
+	return 0;
+}
+
+static int tbkb_resume(struct device *dev)
+{
+	struct tbkb *kb = dev_get_drvdata(dev);
+
+	if (kb->wake_irq > 0)
+		disable_irq(kb->wake_irq);
+	if (kb->connected)
+		tbkb_set_param(kb, TBKB_PARAM_SOFT_POWER, 0);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(tbkb_pm_ops, tbkb_suspend, tbkb_resume);
 
 static int tbkb_probe(struct serdev_device *serdev)
 {
@@ -630,6 +691,10 @@ static int tbkb_probe(struct serdev_device *serdev)
 	if (IS_ERR(kb->plug_gpio))
 		return dev_err_probe(dev, PTR_ERR(kb->plug_gpio), "plug gpio\n");
 
+	kb->wake_gpio = devm_gpiod_get_optional(dev, "wake", GPIOD_IN);
+	if (IS_ERR(kb->wake_gpio))
+		return dev_err_probe(dev, PTR_ERR(kb->wake_gpio), "wake gpio\n");
+
 	serdev_device_set_client_ops(serdev, &tbkb_serdev_ops);
 	ret = devm_serdev_device_open(dev, serdev);
 	if (ret)
@@ -645,6 +710,21 @@ static int tbkb_probe(struct serdev_device *serdev)
 	if (ret)
 		return ret;
 
+	kb->swdev = devm_input_allocate_device(dev);
+	if (!kb->swdev)
+		return -ENOMEM;
+	kb->swdev->name = "Yoga Tab Plus Tablet Mode";
+	kb->swdev->phys = "tb520fu-pogo/input0";
+	kb->swdev->id.bustype = BUS_HOST;
+	kb->swdev->id.vendor = 0x17ef;
+	kb->swdev->id.product = 0x520f;
+	input_set_capability(kb->swdev, EV_SW, SW_TABLET_MODE);
+	/* plug_work reports the real state after the plug GPIO is read. */
+	kb->tablet_mode = false;
+	ret = input_register_device(kb->swdev);
+	if (ret)
+		return dev_err_probe(dev, ret, "tablet-mode switch\n");
+
 	kb->plug_irq = gpiod_to_irq(kb->plug_gpio);
 	if (kb->plug_irq < 0)
 		return dev_err_probe(dev, kb->plug_irq, "plug irq\n");
@@ -654,6 +734,23 @@ static int tbkb_probe(struct serdev_device *serdev)
 			       "tb520fu-pogo-plug", kb);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request plug irq\n");
+
+	if (kb->wake_gpio) {
+		kb->wake_irq = gpiod_to_irq(kb->wake_gpio);
+		if (kb->wake_irq < 0)
+			return dev_err_probe(dev, kb->wake_irq, "wake irq\n");
+
+		ret = devm_request_irq(dev, kb->wake_irq, tbkb_wake_irq,
+				       IRQF_TRIGGER_LOW | IRQF_NO_AUTOEN,
+				       "tb520fu-pogo-wake", kb);
+		if (ret)
+			return dev_err_probe(dev, ret, "wake irq request\n");
+
+		device_init_wakeup(dev, true);
+		ret = dev_pm_set_wake_irq(dev, kb->wake_irq);
+		if (ret)
+			return dev_err_probe(dev, ret, "wake irq arm\n");
+	}
 
 	schedule_delayed_work(&kb->plug_work, 0);
 	return 0;
@@ -670,6 +767,7 @@ static struct serdev_device_driver tbkb_driver = {
 	.driver = {
 		.name = "lenovo-tb520fu-pogo",
 		.of_match_table = tbkb_of_match,
+		.pm = pm_sleep_ptr(&tbkb_pm_ops),
 	},
 };
 module_serdev_device_driver(tbkb_driver);

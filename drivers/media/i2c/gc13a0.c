@@ -50,6 +50,13 @@
 #define GC13A0_REG_ANALOG_GAIN		CCI_REG16(0x0204)
 #define GC13A0_AGAIN_MIN		1024
 #define GC13A0_AGAIN_MAX		0xffff
+/*
+ * Soft ISP AGC starts from the V4L2 default and only walks ~15% per frame.
+ * 1x therefore fades the first preview in from black for several seconds on
+ * both sensors. 8x is a usable indoor starting point; AGC still winds it
+ * down outdoors within about half a second.
+ */
+#define GC13A0_AGAIN_DEFAULT		(8 * GC13A0_AGAIN_MIN)
 
 /*
  * GC13A2 gain, three bytes, 8192 = 1x. CamX stops at 8x; the output keeps
@@ -58,6 +65,7 @@
 #define GC13A2_REG_ANALOG_GAIN		CCI_REG24(0x0204)
 #define GC13A2_AGAIN_MIN		8192
 #define GC13A2_AGAIN_MAX		(32 * 8192)
+#define GC13A2_AGAIN_DEFAULT		(8 * GC13A2_AGAIN_MIN)
 
 #define GC13A0_REG_FRAME_LENGTH		CCI_REG16(0x0340)
 #define GC13A0_FRAME_LENGTH_MAX		0xfffe
@@ -133,6 +141,7 @@ struct gc13a0_variant {
 	u32 gain_reg;
 	u32 gain_min;
 	u32 gain_max;
+	u32 gain_def;
 	u8 stream_off;
 	bool has_test_pattern;
 };
@@ -188,6 +197,7 @@ static const struct gc13a0_variant gc13a0_variant = {
 	.gain_reg = GC13A0_REG_ANALOG_GAIN,
 	.gain_min = GC13A0_AGAIN_MIN,
 	.gain_max = GC13A0_AGAIN_MAX,
+	.gain_def = GC13A0_AGAIN_DEFAULT,
 	.stream_off = 0x00,
 	.has_test_pattern = true,
 };
@@ -206,6 +216,7 @@ static const struct gc13a0_variant gc13a2_variant = {
 	.gain_reg = GC13A2_REG_ANALOG_GAIN,
 	.gain_min = GC13A2_AGAIN_MIN,
 	.gain_max = GC13A2_AGAIN_MAX,
+	.gain_def = GC13A2_AGAIN_DEFAULT,
 	.stream_off = 0x80,
 };
 
@@ -667,7 +678,7 @@ static int gc13a0_init_controls(struct gc13a0 *gc13a0)
 	gc13a0->gain =
 		v4l2_ctrl_new_std(hdl, &gc13a0_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 				  variant->gain_min, variant->gain_max, 1,
-				  variant->gain_min);
+				  variant->gain_def);
 
 	if (variant->has_test_pattern)
 		v4l2_ctrl_new_std_menu_items(hdl, &gc13a0_ctrl_ops,

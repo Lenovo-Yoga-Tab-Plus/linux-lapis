@@ -47,7 +47,6 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
-#include <linux/arm-smccc.h>
 
 #include <dt-bindings/firmware/qcom,scm.h>
 #include <linux/firmware/qcom/qcom_scm.h>
@@ -92,19 +91,6 @@ static int qseecom_tee_bridge_create(phys_addr_t paddr, size_t size, u64 *handle
 
 /* Physical alignment TZ requires of an application image. */
 #define QSEECOM_TEE_IMAGE_ALIGN		SZ_4M
-
-/* Temporary diagnostic: stage the image in the reserved TA region itself. */
-static bool stage_reserved;
-module_param(stage_reserved, bool, 0644);
-MODULE_PARM_DESC(stage_reserved, "stage TA images in qseecom_ta_mem");
-
-static bool stage_plain;
-module_param(stage_plain, bool, 0644);
-MODULE_PARM_DESC(stage_plain, "stage TA images in unbridged coherent DMA memory");
-
-static bool skip_heap_bridge;
-module_param(skip_heap_bridge, bool, 0644);
-MODULE_PARM_DESC(skip_heap_bridge, "do not bridge the reserved TA heap");
 
 /* Sanity bound on one invoke's staging buffer, request plus response plus
  * every patched buffer.
@@ -1490,11 +1476,10 @@ static int qseecom_tee_supp_load_app(struct tee_context *ctx,
 	struct reserved_mem *rmem = NULL;
 	char fw_name[QSEECOM_TEE_MAX_APP_NAME + sizeof(".mdt")];
 	char app_name[QSEECOM_TEE_MAX_APP_NAME];
-	size_t img_len, mdt_len, plain_size = 0;
+	size_t img_len, mdt_len;
 	phys_addr_t img_phys;
 	const struct firmware *fw;
-	void *aligned, *aux = NULL, *plain = NULL;
-	dma_addr_t plain_base;
+	void *aligned, *aux = NULL;
 	struct qcom_tzmem_pool *aux_pool = NULL;
 	u64 bridge_handle = 0;
 	bool bridge_valid = false;
@@ -1547,105 +1532,23 @@ static int qseecom_tee_supp_load_app(struct tee_context *ctx,
 	 * leaves TZ with nowhere to load it and APP_START returns -ENOMEM.
 	 */
 	ret = qcom_scm_shm_bridge_enable(qtee->dev);
-	dev_info(qtee->dev, "SHM bridge enable: %d\n", ret);
 	if (ret && ret != -EOPNOTSUPP)
 		goto out_release;
 
+	heap_np = of_find_compatible_node(NULL, NULL, "qcom,qseecom-ta-heap");
+	if (heap_np) {
+		mem_np = of_parse_phandle(heap_np, "memory-region", 0);
+		rmem = mem_np ? of_reserved_mem_lookup(mem_np) : NULL;
+		if (rmem && IS_ALIGNED(rmem->base, QSEECOM_TEE_IMAGE_ALIGN)) {
+			ret = qseecom_tee_bridge_create(rmem->base, rmem->size,
+							&bridge_handle);
+			if (ret)
+				goto out_free_stage;
+			bridge_valid = true;
+		}
+	}
+
 	{
-		struct arm_smccc_res ver_res;
-		u32 loaded_id = 0;
-		const char *names[] = { "cmnlib64", "cmnlib", "keymaster",
-					"gatekeeper", "goodixfp64" };
-		unsigned int i;
-
-		__arm_smccc_smc(ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL,
-						   ARM_SMCCC_SMC_64, 2,
-						   0x0603),
-				0x1, 10, 0, 0, 0, 0, 0, &ver_res, NULL);
-		dev_info(qtee->dev,
-			 "raw qsee version: status %#lx version %#lx\n",
-			 ver_res.a0, ver_res.a1);
-
-		/* Vendor SCM_SIP_FNID(SCM_SVC_INFO, GET_FEAT_VERSION). */
-		__arm_smccc_smc(0x02000603, 1, 10, 0, 0, 0, 0, 0,
-				&ver_res, NULL);
-		dev_info(qtee->dev,
-			 "legacy version query: status %#lx version %#lx\n",
-			 ver_res.a0, ver_res.a1);
-
-		/* SIP INFO/GET_FEAT_VERSION with FEATURE_ID_WHITELIST. */
-		__arm_smccc_smc(0x02000603, 1, 15, 0, 0, 0, 0, 0,
-				&ver_res, NULL);
-		dev_info(qtee->dev,
-			 "raw whitelist feature: status %#lx version %#lx\n",
-			 ver_res.a0, ver_res.a1);
-
-		for (i = 0; i < ARRAY_SIZE(names); i++) {
-			int lookup = qcom_scm_qseecom_app_get_id(names[i],
-								 &loaded_id);
-			dev_info(qtee->dev, "app '%s' lookup: %d id %u\n",
-				 names[i], lookup, loaded_id);
-		}
-	}
-
-	if (!skip_heap_bridge) {
-		heap_np = of_find_compatible_node(NULL, NULL,
-						  "qcom,qseecom-ta-heap");
-		if (heap_np) {
-			mem_np = of_parse_phandle(heap_np, "memory-region", 0);
-			rmem = mem_np ? of_reserved_mem_lookup(mem_np) : NULL;
-			if (rmem &&
-			    IS_ALIGNED(rmem->base, QSEECOM_TEE_IMAGE_ALIGN)) {
-				ret = qseecom_tee_bridge_create(rmem->base,
-								rmem->size,
-								&bridge_handle);
-				if (ret)
-					goto out_free_stage;
-				bridge_valid = true;
-				dev_info(qtee->dev, "TA heap %pa bridge %llu\n",
-					 &rmem->base,
-					 (unsigned long long)bridge_handle);
-
-				{
-					u64 tz_handle = 0;
-					int tz_ret = qcom_tzmem_shm_bridge_create(
-						rmem->base, SZ_4K, &tz_handle);
-
-					dev_info(qtee->dev,
-						 "tzmem bridge probe: ret %d handle %llu\n",
-						 tz_ret,
-						 (unsigned long long)tz_handle);
-					if (!tz_ret && tz_handle)
-						qcom_scm_shm_bridge_delete(tz_handle);
-				}
-			}
-		}
-	}
-
-	if (stage_plain) {
-		plain_size = PAGE_ALIGN(img_len + QSEECOM_TEE_IMAGE_ALIGN);
-		plain = dma_alloc_coherent(qtee->dev, plain_size, &plain_base,
-					   GFP_KERNEL);
-		if (!plain) {
-			ret = -ENOMEM;
-			goto out_free_stage;
-		}
-		img_phys = ALIGN(plain_base, QSEECOM_TEE_IMAGE_ALIGN);
-		aligned = plain + (img_phys - plain_base);
-
-		dev_info(qtee->dev,
-			 "staging '%s' at %pa in unbridged coherent memory\n",
-			 app_name, &img_phys);
-	} else if (stage_reserved && rmem &&
-	    IS_ALIGNED(rmem->base, QSEECOM_TEE_IMAGE_ALIGN) &&
-	    img_len <= rmem->size) {
-		img_phys = rmem->base;
-		aligned = phys_to_virt(img_phys);
-
-		dev_info(qtee->dev,
-			 "staging '%s' at %pa in reserved TA heap\n",
-			 app_name, &img_phys);
-	} else {
 		struct qcom_tzmem_pool_config aux_config = {
 			.policy = QCOM_TZMEM_POLICY_STATIC,
 			.initial_size = 20 * SZ_1M,
@@ -1688,31 +1591,12 @@ static int qseecom_tee_supp_load_app(struct tee_context *ctx,
 		ret = qcom_scm_qseecom_app_load(img_phys, mdt_len, img_len,
 						&app_id);
 
-	if (ret) {
-		struct arm_smccc_res raw;
-
-		/* Same QSEE_OS/APP_MGR/APP_START call, variant conventions. */
-		__arm_smccc_smc(0x32000101, 3, mdt_len, img_len, img_phys,
-				0, 0, 0, &raw, NULL);
-		dev_info(qtee->dev,
-			 "raw smc32 app start: status %#lx result %#lx type %#lx data %#lx\n",
-			 raw.a0, raw.a1, raw.a2, raw.a3);
-
-		__arm_smccc_smc(0xb2000101, 3, mdt_len, img_len, img_phys,
-				0, 0, 0, &raw, NULL);
-		dev_info(qtee->dev,
-			 "raw smc32-fast app start: status %#lx result %#lx type %#lx data %#lx\n",
-			 raw.a0, raw.a1, raw.a2, raw.a3);
-	}
-
 out_free_stage:
 	if (aux_pool) {
 		if (aux)
 			qcom_tzmem_free(aux);
 		qcom_tzmem_pool_free(aux_pool);
 	}
-	if (plain)
-		dma_free_coherent(qtee->dev, plain_size, plain, plain_base);
 	if (bridge_valid)
 		qcom_scm_shm_bridge_delete(bridge_handle);
 	if (mem_np)

@@ -130,6 +130,18 @@ config VIDEO_GT9772
 	  This driver can be built as a module. If so, the module will be
 	  called gt9772.
 
+config VIDEO_SC202CS
+	tristate "SmartSens SC202CS macro sensor binder"
+	select V4L2_CCI_I2C
+	help
+	  Minimal binder for the SmartSens SC202CS 2 MP macro sensor on
+	  the Lenovo Yoga Tab Plus (TB520FU) rear module (CCI0 master 1).
+	  Powers the sensor and verifies the chip ID; streaming tables
+	  are not ported yet.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called sc202cs.
+
 config VIDEO_HI556
 	tristate "Hynix Hi-556 sensor support"
 	help

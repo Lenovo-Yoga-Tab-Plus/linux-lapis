@@ -95,4 +95,14 @@ config TYPEC_MUX_WCD939X_USBSS
 	  common USB Type-C connector.
 	  If compiled as a module, the module will be named wcd939x-usbss.
 
+config TYPEC_MUX_PS5169
+	tristate "Parade PS5169 USB/DP linear redriver binder"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Minimal binder for the Parade PS5169 on the Lenovo Yoga Tab Plus.
+	  Verifies the chip ID and leaves the bootloader EQ in place.
+	  Full per-orientation EQ tuning is future work.
+	  If compiled as a module, the module will be named parade-ps5169.
+
 endmenu

@@ -50,6 +50,120 @@
 	 */
 	region_country = "ROW";
 
+	/*
+	 * Board NTC thermistors from the stock tree (channel numbers match
+	 * live_merged.dts). Skin drives CPU/GPU cooling; the others are
+	 * visible for monitoring and for later HBM clamp.
+	 */
+	thermal-zones {
+		skin-msm-therm {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
+
+			trips {
+				skin_alert: trip0 {
+					temperature = <46000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				skin_hot: trip1 {
+					temperature = <50000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&skin_alert>;
+					cooling-device =
+						<&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&backlight 1 2>;
+				};
+
+				map1 {
+					trip = <&skin_hot>;
+					cooling-device = <&backlight 2 2>;
+				};
+			};
+		};
+
+		quiet-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX2_GPIO_100K_PU(1)>;
+
+			trips {
+				quiet_alert: trip0 {
+					temperature = <55000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+		};
+
+		wlan-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX3_THM_100K_PU(1)>;
+
+			trips {
+				wlan_alert: trip0 {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+		};
+
+		ufs-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX2_GPIO_100K_PU(7)>;
+
+			trips {
+				ufs_alert: trip0 {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+		};
+
+		batt1-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_THM_100K_PU(7)>;
+
+			trips {
+				batt1_alert: trip0 {
+					temperature = <45000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+		};
+
+		usb1-conn-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX4_THM_100K_PU(7)>;
+
+			trips {
+				usb1_alert: trip0 {
+					temperature = <60000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+		};
+	};
+
 	aliases {
 		serial0 = &uart15;
 		serial1 = &uart14;
@@ -89,7 +203,7 @@
 	gpio-keys {
 		compatible = "gpio-keys";
 
-		pinctrl-0 = <&volume_up_n>, <&pen_hall_default>, <&folio_hall_default>;
+		pinctrl-0 = <&volume_up_n>, <&lid_hall_default>;
 		pinctrl-names = "default";
 
 		key-volume-up {
@@ -98,34 +212,19 @@
 			gpios = <&pm8550_gpios 6 GPIO_ACTIVE_LOW>;
 			debounce-interval = <15>;
 			linux,can-disable;
-			wakeup-source;
 		};
 
 		/*
-		 * Downstream hall_detect@0 has two Hall sensors, TLMM 177 and
-		 * 182. GPIO 177 goes low when the pen is docked on the tablet
-		 * edge (verified on hardware), so it must not be reported as a
-		 * lid switch: that makes userspace treat the built-in panel as
-		 * closed whenever the pen is attached.
+		 * Keyboard-cover lid. Downstream lenovo_kb uses TLMM 200
+		 * (active low, pull-up). TLMM 177 and 182 are the pen-dock
+		 * Hall sensors and belong to the pen charger, not SW_LID.
 		 */
-		event-hall-pen {
-			label = "Pen Dock Hall Switch";
-			gpios = <&tlmm 177 GPIO_ACTIVE_LOW>;
-			linux,input-type = <EV_SW>;
-			linux,code = <SW_PEN_INSERTED>;
-			linux,can-disable;
-		};
-
-		/*
-		 * GPIO 182 is the second stock Hall line (0xb6). Treated as the
-		 * folio/cover lid; confirm with a magnetic cover before relying
-		 * on logind HandleLidSwitch (keep ignore until verified).
-		 */
-		event-hall-folio {
-			label = "Folio Cover Hall Switch";
-			gpios = <&tlmm 182 GPIO_ACTIVE_LOW>;
+		event-hall-lid {
+			label = "Keyboard Cover Hall Switch";
+			gpios = <&tlmm 200 GPIO_ACTIVE_LOW>;
 			linux,input-type = <EV_SW>;
 			linux,code = <SW_LID>;
+			debounce-interval = <15>;
 			linux,can-disable;
 			wakeup-source;
 		};
@@ -178,6 +277,18 @@
 					};
 				};
 			};
+		};
+
+		pen-charger {
+			compatible = "lenovo,tb520fu-pen-charger";
+
+			enable-gpios = <&tlmm 178 GPIO_ACTIVE_HIGH>;
+			/* Dock edge, then the second magnet. Either one means docked. */
+			hall-gpios = <&tlmm 177 GPIO_ACTIVE_LOW>,
+				     <&tlmm 182 GPIO_ACTIVE_LOW>;
+
+			pinctrl-0 = <&pen_charger_default>;
+			pinctrl-names = "default";
 		};
 	};
 
@@ -882,6 +993,7 @@
 	backlight: backlight@11 {
 		compatible = "kinetic,ktz8866";
 		reg = <0x11>;
+		#cooling-cells = <2>;
 
 		/*
 		 * Values from the stock "lenovo,ktz8866" init-cmds:
@@ -892,6 +1004,8 @@
 		vddpos-microvolt = <5800000>;
 		vddneg-microvolt = <5800000>;
 		current-num-sinks = <6>;
+		/* Stock HBM current limits for reg 0x15 (both ICs). */
+		hbm-levels = <0x9d 0xcd 0xed>;
 		kinetic,bl-cfg1 = <0xfb>;
 		kinetic,bl-cfg2 = <0xc5>;
 		kinetic,bl-dimming = <0x88>;
@@ -947,6 +1061,20 @@
 		awinic,audio-channel = <2>;
 		awinic,sync-flag;
 		sound-name-prefix = "Amp2";
+	};
+
+	/*
+	 * Parade PS5169 USB 3.2 / DP linear redriver. Orientation/mode switch
+	 * only for now — intercalating it into the SS PHY graph hung boot and
+	 * left MSM without a DRM card. Revisit the graph once the mux path is
+	 * proven with the Type-C switch callbacks alone.
+	 */
+	ps5169: redriver@30 {
+		compatible = "parade,ps5169";
+		reg = <0x30>;
+		orientation-switch;
+		mode-switch;
+		status = "okay";
 	};
 
 	/*
@@ -1313,6 +1441,8 @@
 		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
 
 		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
+		leds = <&privacy_indicator>;
+		led-names = "privacy";
 		pinctrl-0 = <&cam0_default>, <&cam0_reset_active>;
 		pinctrl-1 = <&cam0_sleep>, <&cam0_reset_suspend>;
 		pinctrl-names = "default", "sleep";
@@ -1341,6 +1471,38 @@
 	status = "okay";
 };
 
+/*
+ * Rear macro: SmartSens SC202CS (2 MP) on CCI0 master 1, CSIPHY1,
+ * MCLK1 @ GPIO101, reset GPIO15, WL2868C rails.
+ *
+ * CamX mode tables are in downstream/camera_extract/sc202cs_mode_tables.inc
+ * (from vendor com.qti.sensormodule.lapis_lce_sc202cs_macro.bin). The chip
+ * NACKs on this bus (reg 0x3107 → -6) and has no CSI endpoint yet, so the
+ * node stays disabled until the power/CSI path is fixed.
+ */
+&cci0_i2c1 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	clock-frequency = <400000>;
+	status = "okay";
+
+	macro_camera: camera@36 {
+		compatible = "smartsens,sc202cs";
+		reg = <0x36>;
+		orientation = <1>;
+		rotation = <0>;
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+		reset-gpios = <&tlmm 15 GPIO_ACTIVE_LOW>;
+		dovdd-supply = <&camera_ldo7>;
+		avdd-supply = <&camera_ldo3>;
+		dvdd-supply = <&camera_ldo2>;
+		status = "disabled";
+	};
+};
+
 &cci1_i2c0 {
 	#address-cells = <1>;
 	#size-cells = <0>;
@@ -1362,6 +1524,8 @@
 		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
 
 		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+		leds = <&privacy_indicator>;
+		led-names = "privacy";
 		pinctrl-0 = <&cam3_default>, <&cam3_reset_active>;
 		pinctrl-1 = <&cam3_sleep>, <&cam3_reset_suspend>;
 		pinctrl-names = "default", "sleep";
@@ -1399,9 +1563,111 @@
 	};
 };
 
+&pm8550_pwm {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/*
+	 * Front-camera privacy lamp on LPG channel 1 (0xe800). Described as a
+	 * single LED so a brightness write from v4l2 lights it; a multi-color
+	 * node defaults every subled intensity to 0 and stays dark.
+	 */
+	privacy_indicator: led@1 {
+		reg = <1>;
+		color = <LED_COLOR_ID_WHITE>;
+		function = LED_FUNCTION_INDICATOR;
+		label = "privacy:camera";
+	};
+};
+
+&pm8550_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(1)>;
+	io-channel-names = "thermal";
+};
+
+&pmk8550_vadc {
+	channel@103 {
+		reg = <ADC5_GEN3_DIE_TEMP(1)>;
+		label = "pm8550_die_temp";
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@144 {
+		reg = <ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
+		label = "skin-msm-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
+	channel@14b {
+		reg = <ADC5_GEN3_AMUX2_GPIO_100K_PU(1)>;
+		label = "quiet-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
+	channel@146 {
+		reg = <ADC5_GEN3_AMUX3_THM_100K_PU(1)>;
+		label = "wlan-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
+	channel@703 {
+		reg = <ADC5_GEN3_DIE_TEMP(7)>;
+		label = "pm8550b_die_temp";
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@744 {
+		reg = <ADC5_GEN3_AMUX1_THM_100K_PU(7)>;
+		label = "batt1-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
+	channel@747 {
+		reg = <ADC5_GEN3_AMUX4_THM_100K_PU(7)>;
+		label = "usb1-conn-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
+	channel@74b {
+		reg = <ADC5_GEN3_AMUX2_GPIO_100K_PU(7)>;
+		label = "ufs-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+};
+
+/* PM8550B high-voltage haptics (stock qcom,hv-haptics@f000,
+ * vmax 1700 mV, LRA 5872 us). No upstream driver for qcom,hv-haptics
+ * on PM8550B in this tree yet; enable once the driver lands.
+ * &pm8550b_haptics { status = "okay"; };
+ */
+
 &pm8550b_eusb2_repeater {
 	vdd18-supply = <&vreg_l15b_1p8>;
 	vdd3-supply = <&vreg_l5b_3p1>;
+	/* From stock qcom,param-override-seq on lapis. */
+	qcom,tune-usb2-amplitude = /bits/ 8 <0x0d>;
+	qcom,tune-usb2-preem = /bits/ 8 <0x07>;
+	qcom,tune-usb2-disc-thres = /bits/ 8 <0x06>;
+	qcom,squelch-detector-bp = <(-4000)>;
 };
 
 &pm8550vs_c {
@@ -1469,6 +1735,13 @@
 			power-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
 			tx-en-gpios = <&tlmm 119 GPIO_ACTIVE_HIGH>;
 			plug-gpios = <&tlmm 198 GPIO_ACTIVE_LOW>;
+			/*
+			 * Held disabled while awake. Suspend puts the cover
+			 * in soft-power, then arms this falling edge so a
+			 * key press wakes the tablet without the idle UART
+			 * dip latching in the PDC.
+			 */
+			wake-gpios = <&tlmm 171 GPIO_ACTIVE_LOW>;
 		};
 	};
 };
@@ -1611,8 +1884,25 @@
 		bias-disable;
 	};
 
-	pen_hall_default: pen-hall-default-state {
-		pins = "gpio177";
+	pen_charger_default: pen-charger-default-state {
+		enable-pins {
+			pins = "gpio178";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		hall-pins {
+			pins = "gpio177", "gpio182";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+			input-enable;
+		};
+	};
+
+	lid_hall_default: lid-hall-default-state {
+		pins = "gpio200";
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
@@ -1658,12 +1948,11 @@
 		input-enable;
 	};
 
-	folio_hall_default: folio-hall-default-state {
-		pins = "gpio182";
+	qup_uart14_sleep: qup-uart14-sleep-state {
+		pins = "gpio24", "gpio25", "gpio26", "gpio27";
 		function = "gpio";
 		drive-strength = <2>;
-		bias-pull-up;
-		input-enable;
+		bias-pull-down;
 	};
 
 	amp_grp0_rst_default: amp-grp0-rst-default-state {
@@ -1745,6 +2034,13 @@
 		};
 	};
 
+	/*
+	 * BT UART sleep: park TX/RX/CTS/RTS as GPIO inputs with pull-down
+	 * so the WCN7850 can idle and hci_qca IBS suspend completes instead
+	 * of timing out (which previously aborted suspend and forced the
+	 * lapis-bt-suspend unbind workaround).
+	 */
+
 	disp_reset_n_active: disp-reset-n-active-state {
 		pins = "gpio133";
 		function = "gpio";
@@ -1807,6 +2103,9 @@
 };
 
 &uart14 {
+	pinctrl-0 = <&qup_uart14_default>, <&qup_uart14_cts_rts>;
+	pinctrl-1 = <&qup_uart14_sleep>;
+	pinctrl-names = "default", "sleep";
 	status = "okay";
 
 	bluetooth {

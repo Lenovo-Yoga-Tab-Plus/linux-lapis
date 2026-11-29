@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/rpmsg.h>
 #include <linux/slab.h>
@@ -296,6 +297,11 @@ static struct rpmsg_driver pmic_glink_rpmsg_driver = {
 	},
 };
 
+static const struct of_device_id pmic_glink_child_match[] = {
+	{ .compatible = "lenovo,tb520fu-pen-charger" },
+	{}
+};
+
 static int pmic_glink_probe(struct platform_device *pdev)
 {
 	struct pdr_service *service;
@@ -351,6 +357,16 @@ static int pmic_glink_probe(struct platform_device *pdev)
 		}
 	}
 
+	/*
+	 * Board-specific siblings such as the lapis pen charger live under
+	 * this node. Populate only matching children so usb-c-connector is
+	 * left as a fwnode for UCSI/altmode.
+	 */
+	ret = of_platform_populate(pdev->dev.of_node, pmic_glink_child_match,
+				   NULL, &pdev->dev);
+	if (ret)
+		goto out_release_aux_devices;
+
 	mutex_lock(&__pmic_glink_lock);
 	__pmic_glink = pg;
 	mutex_unlock(&__pmic_glink_lock);
@@ -376,6 +392,7 @@ static void pmic_glink_remove(struct platform_device *pdev)
 {
 	struct pmic_glink *pg = dev_get_drvdata(&pdev->dev);
 
+	of_platform_depopulate(&pdev->dev);
 	pdr_handle_release(pg->pdr);
 
 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_BATT))

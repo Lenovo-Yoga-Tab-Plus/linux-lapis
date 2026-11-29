@@ -1017,14 +1017,11 @@ static int audioreach_widget_load_pga(struct snd_soc_component *component,
 	dobj = &w->dobj;
 	mod = dobj->private;
 	/*
-	 * Q13, so 0x2000 is 0 dB and 0x4000 is +6 dB. The speaker stream is
-	 * vol_ctrl1. Android drives that path hotter than unity; the Awinic
-	 * profile still limits the amplifiers.
+	 * Default is unity (Q13 0x2000). The TB520FU speaker path needs
+	 * +6 dB (0x4000) to match Android; that is set by UCM in
+	 * alsa-ucm-conf-sm8650 HiFi.conf (Speaker EnableSequence), not here.
 	 */
-	if (w->name && strends(w->name, "vol_ctrl1"))
-		mod->gain = 0x4000;
-	else
-		mod->gain = VOL_CTRL_DEFAULT_GAIN;
+	mod->gain = VOL_CTRL_DEFAULT_GAIN;
 
 	ret = snd_soc_tplg_widget_bind_event(w, audioreach_widget_ops,
 					     ARRAY_SIZE(audioreach_widget_ops),
