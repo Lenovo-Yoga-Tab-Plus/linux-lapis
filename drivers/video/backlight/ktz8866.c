@@ -6,12 +6,15 @@
  */
 
 #include <linux/backlight.h>
+#include <linux/bitfield.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
+#include <linux/thermal.h>
 
 #define DEFAULT_BRIGHTNESS 1500
 #define MAX_BRIGHTNESS 2047
@@ -72,6 +75,17 @@ struct ktz8866 {
 	u32 outp_cfg;
 	u32 outn_cfg;
 	bool bias_primary_only;
+	/*
+	 * Stock hbm-levels (e.g. 0x9d/0xcd/0xed) are written to reg 0x15
+	 * on both ICs. Index is exposed as hbm_level; thermal cooling
+	 * clamps the effective index downward when the skin zone trips.
+	 */
+	u32 hbm_levels[8];
+	int num_hbm_levels;
+	unsigned int hbm_level;
+	unsigned long hbm_cool_state;
+	struct mutex hbm_lock;
+	struct thermal_cooling_device *cdev;
 };
 
 /* For debug purpose */
@@ -170,6 +184,30 @@ static void bl_ic_ktz8866_set_lcd_bias_by_gpio(bool enable)
 	gpiod_set_value_cansleep(priv->enn_gpio, val);
 }
 
+static unsigned int ktz8866_hbm_effective(struct ktz8866 *ktz)
+{
+	unsigned int max_idx;
+	unsigned int cool;
+
+	if (ktz->num_hbm_levels <= 0)
+		return 0;
+
+	max_idx = ktz->num_hbm_levels - 1;
+	cool = min_t(unsigned long, ktz->hbm_cool_state, max_idx);
+	return min(ktz->hbm_level, max_idx - cool);
+}
+
+static int ktz8866_hbm_apply(struct ktz8866 *ktz)
+{
+	unsigned int idx;
+
+	if (ktz->num_hbm_levels <= 0)
+		return 0;
+
+	idx = ktz8866_hbm_effective(ktz);
+	return ktz8866_write(ktz, PWM_RAMP_TIME, ktz->hbm_levels[idx]);
+}
+
 static int bl_ic_ktz8866_enable(struct ktz8866 *ktz, bool enable)
 {
 	int ret;
@@ -201,7 +239,12 @@ static int bl_ic_ktz8866_enable(struct ktz8866 *ktz, bool enable)
 		ret = ktz8866_write(ktz, BL_OPTION2, 0x37);
 		if (ret)
 			goto error;
-		if (ktz->pwm_ramp_time >= 0) {
+		/* Reg 0x15: HBM current limit (stock) or DT pwm-ramp fallback */
+		if (ktz->num_hbm_levels > 0) {
+			ret = ktz8866_hbm_apply(ktz);
+			if (ret)
+				goto error;
+		} else if (ktz->pwm_ramp_time >= 0) {
 			ret = ktz8866_write(ktz, PWM_RAMP_TIME, ktz->pwm_ramp_time);
 			if (ret)
 				goto error;
@@ -343,6 +386,18 @@ static void ktz8866_parse_dt(struct ktz8866 *ktz)
 	if (!device_property_read_u32(dev, "vddneg-microvolt", &val) &&
 	    val >= 4000000 && val <= 6500000)
 		ktz->outn_cfg = (val - 4000000) / 50000;
+	/* HBM current limits from downstream (optional, max 8). */
+	ktz->num_hbm_levels = 0;
+	{
+		int n = device_property_count_u32(dev, "hbm-levels");
+
+		if (n > 0) {
+			n = min(n, (int)ARRAY_SIZE(ktz->hbm_levels));
+			if (!device_property_read_u32_array(dev, "hbm-levels",
+							    ktz->hbm_levels, n))
+				ktz->num_hbm_levels = n;
+		}
+	}
 	ktz->bias_primary_only =
 		device_property_read_bool(dev, "kinetic,lcd-bias-primary-only");
 }
@@ -397,11 +452,118 @@ static ssize_t reg_dump_store(struct device *dev,
 
 static DEVICE_ATTR_RW(reg_dump);
 
+static ssize_t hbm_level_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct backlight_device *bd = dev_get_drvdata(dev);
+	struct ktz8866 *ktz = bl_get_data(bd);
+	unsigned int req, eff;
+
+	mutex_lock(&ktz->hbm_lock);
+	req = ktz->hbm_level;
+	eff = ktz8866_hbm_effective(ktz);
+	mutex_unlock(&ktz->hbm_lock);
+
+	return sysfs_emit(buf, "%u %u\n", req, eff);
+}
+
+static ssize_t hbm_level_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t size)
+{
+	struct backlight_device *bd = dev_get_drvdata(dev);
+	struct ktz8866 *ktz = bl_get_data(bd);
+	unsigned int level;
+	int ret;
+
+	if (ktz->num_hbm_levels <= 0)
+		return -ENODEV;
+
+	ret = kstrtouint(buf, 0, &level);
+	if (ret)
+		return ret;
+	if (level >= (unsigned int)ktz->num_hbm_levels)
+		return -EINVAL;
+
+	mutex_lock(&ktz->hbm_lock);
+	ktz->hbm_level = level;
+	ret = ktz8866_hbm_apply(ktz);
+	mutex_unlock(&ktz->hbm_lock);
+
+	return ret ? ret : size;
+}
+
+static DEVICE_ATTR_RW(hbm_level);
+
 static struct attribute *ktz8866_reg_attrs[] = {
 	&dev_attr_reg_dump.attr,
+	&dev_attr_hbm_level.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(ktz8866_reg);
+
+static int ktz8866_get_max_state(struct thermal_cooling_device *cdev,
+				 unsigned long *state)
+{
+	struct ktz8866 *ktz = cdev->devdata;
+
+	*state = ktz->num_hbm_levels > 0 ? ktz->num_hbm_levels - 1 : 0;
+	return 0;
+}
+
+static int ktz8866_get_cur_state(struct thermal_cooling_device *cdev,
+				 unsigned long *state)
+{
+	struct ktz8866 *ktz = cdev->devdata;
+
+	*state = ktz->hbm_cool_state;
+	return 0;
+}
+
+static int ktz8866_set_cur_state(struct thermal_cooling_device *cdev,
+				 unsigned long state)
+{
+	struct ktz8866 *ktz = cdev->devdata;
+	unsigned long max_state;
+	int ret;
+
+	max_state = ktz->num_hbm_levels > 0 ? ktz->num_hbm_levels - 1 : 0;
+	if (state > max_state)
+		return -EINVAL;
+
+	mutex_lock(&ktz->hbm_lock);
+	ktz->hbm_cool_state = state;
+	ret = ktz8866_hbm_apply(ktz);
+	mutex_unlock(&ktz->hbm_lock);
+
+	return ret;
+}
+
+static const struct thermal_cooling_device_ops ktz8866_cooling_ops = {
+	.get_max_state = ktz8866_get_max_state,
+	.get_cur_state = ktz8866_get_cur_state,
+	.set_cur_state = ktz8866_set_cur_state,
+};
+
+static void ktz8866_hbm_init_from_hw(struct ktz8866 *ktz)
+{
+	unsigned int val = 0;
+	int i;
+
+	if (ktz->num_hbm_levels <= 0)
+		return;
+
+	regmap_read(ktz->regmap, PWM_RAMP_TIME, &val);
+	for (i = 0; i < ktz->num_hbm_levels; i++) {
+		if (ktz->hbm_levels[i] == val) {
+			ktz->hbm_level = i;
+			return;
+		}
+	}
+	/* No match: keep level 0 and program it so both ICs agree. */
+	ktz->hbm_level = 0;
+	ktz8866_hbm_apply(ktz);
+}
 
 static int ktz8866_probe(struct i2c_client *client)
 {
@@ -415,6 +577,7 @@ static int ktz8866_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	ktz->client = client;
+	mutex_init(&ktz->hbm_lock);
 	ktz->regmap = devm_regmap_init_i2c(client, &ktz8866_regmap_config);
 	if (IS_ERR(ktz->regmap))
 		return dev_err_probe(&client->dev, PTR_ERR(ktz->regmap), "failed to init regmap\n");
@@ -454,9 +617,21 @@ static int ktz8866_probe(struct i2c_client *client)
 
 	priv = ktz;
 	ktz8866_init(ktz);
+	ktz8866_hbm_init_from_hw(ktz);
 
-	dev_info(&client->dev, "initialized, secondary %s, sinks 0x%02x, cfg1 0x%02x\n",
-		 ktz->slave ? "present" : "absent", ktz->sinks, ktz->bl_cfg1);
+	if (ktz->num_hbm_levels > 0) {
+		ktz->cdev = devm_thermal_of_cooling_device_register(
+			&client->dev, 0, "ktz8866-hbm", ktz,
+			&ktz8866_cooling_ops);
+		if (IS_ERR(ktz->cdev))
+			return dev_err_probe(&client->dev, PTR_ERR(ktz->cdev),
+					     "hbm cooling device\n");
+	}
+
+	dev_info(&client->dev,
+		 "initialized, secondary %s, sinks 0x%02x, cfg1 0x%02x, hbm %u/%d\n",
+		 ktz->slave ? "present" : "absent", ktz->sinks, ktz->bl_cfg1,
+		 ktz->hbm_level, ktz->num_hbm_levels);
 
 	return 0;
 }

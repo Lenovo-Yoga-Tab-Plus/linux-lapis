@@ -17,6 +17,7 @@
 #include <linux/elf.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/personality.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
@@ -241,8 +242,14 @@ static int c_show(struct seq_file *m, void *v)
 	if (compat)
 		seq_printf(m, "model name\t: ARMv8 Processor rev %d (%s)\n",
 			   MIDR_REVISION(midr), COMPAT_ELF_PLATFORM);
-	else
-		seq_puts(m, "model name\t: Snapdragon 8 Gen 3\n");
+	else {
+		const char *model = NULL;
+
+		of_property_read_string(of_root, "model", &model);
+		if (!model)
+			model = "ARMv8 Processor";
+		seq_printf(m, "model name\t: %s\n", model);
+	}
 
 	seq_printf(m, "BogoMIPS\t: %lu.%02lu\n",
 		   loops_per_jiffy / (500000UL/HZ),

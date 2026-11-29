@@ -712,11 +712,6 @@ static int lapis_tianma_init_sequence(struct nt36532 *ctx)
 				     0xce, 0x01, 0xb0, 0x00, 0x0a, 0x06, 0x51,
 				     0x03, 0xc0);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x92, 0x11, 0x00);
-	/* Ensure PPS geometry is filled even if host timing setup raced us. */
-	if (!ctx->dsc.pic_width || !ctx->dsc.pic_height) {
-		ctx->dsc.pic_width = mode->mode.hdisplay;
-		ctx->dsc.pic_height = mode->mode.vdisplay;
-	}
 	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
 	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
 	mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
@@ -866,6 +861,8 @@ static int lapis_boe_init_sequence(struct nt36532 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x92, 0x11, 0x00);
 	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
 	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
+	mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
+					    MIPI_DSI_COMPRESSION_DSC, 0);
 
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb2, mode->refresh_b2);
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb3, mode->refresh_b3);
@@ -959,6 +956,8 @@ static const struct drm_dsc_config csot_dsc_cfg = {
 	.bits_per_component = 8,
 	.bits_per_pixel = 8 << 4,
 	.block_pred_enable = true,
+	.pic_width = 3000,
+	.pic_height = 2120,
 };
 
 static const struct drm_dsc_config lapis_dsc_cfg = {
@@ -976,6 +975,9 @@ static const struct drm_dsc_config lapis_dsc_cfg = {
 	 * Stock declares mdss-dsc-scr-version = 1, see MIPI_DSI_MODE_DSC_1_1_SCR.
 	 */
 	.first_line_bpg_offset = 15,
+	/* 1472 x 2 DSI links by 1840 (LAPIS_DISPLAY_MODE). */
+	.pic_width = 2944,
+	.pic_height = 1840,
 };
 
 static int nt36532_probe(struct mipi_dsi_device *dsi)
@@ -1121,7 +1123,8 @@ static const struct panel_info lapis_tianma_panel_info = {
 
 static const struct panel_info lapis_boe_panel_info = {
 	.lanes = 4,
-	.format = MIPI_DSI_FMT_RGB888,
+	/* Same 10-bit DSC path as Tianma; stock BOE uses bpp 0x1e. */
+	.format = MIPI_DSI_FMT_RGB101010,
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
 		      MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM |
 		      MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT |
