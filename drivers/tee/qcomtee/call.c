@@ -5,6 +5,13 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <crypto/sha2.h>
+#include <linux/firmware.h>
+#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/io.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/slab.h>
 #include <linux/tee.h>
 #include <linux/platform_device.h>
@@ -680,6 +687,433 @@ out_failed:
 	qcomtee_object_put(client_env);
 }
 
+/* CAppLoader (modern) and CQSEEComCompatAppLoader (legacy QSEECOM TAs). */
+#define QCOMTEE_CAPPLOADER_UID			3
+#define QCOMTEE_CQSEECOM_COMPAT_APPLOADER_UID	122
+
+#define QCOMTEE_IAPPLOADER_OP_LOAD_FROM_BUFFER	0
+#define QCOMTEE_IAPPLOADER_OP_LOAD_FROM_REGION	1
+#define QCOMTEE_IAPPLOADER_OP_LOAD_EMBEDDED	2
+#define QCOMTEE_IAPPLOADER_OP_CONNECT		3
+
+#define QCOMTEE_COMPAT_APPLOADER_OP_LOAD_FROM_REGION	0
+#define QCOMTEE_COMPAT_APPLOADER_OP_LOAD_FROM_BUFFER	1
+#define QCOMTEE_COMPAT_APPLOADER_OP_LOOKUP_TA		2
+
+/* Optional control: uefisecapp always returns ALREADY_LOADED (16). */
+static bool probe_uefisecapp;
+module_param(probe_uefisecapp, bool, 0644);
+MODULE_PARM_DESC(probe_uefisecapp,
+		 "Also stage/load uefisecapp.mbn during AppLoader probe");
+
+/* Android QSEECOM-compat uses loadFromBuffer; try it for small TAs. */
+static bool probe_load_from_buffer = true;
+module_param(probe_load_from_buffer, bool, 0644);
+MODULE_PARM_DESC(probe_load_from_buffer,
+		 "Try loadFromBuffer (UID 122 compat + UID 3 IAppLoader) for hdcp1");
+
+/* Skip loadFromRegion so buffer can be a clean first-load. */
+static bool probe_skip_region;
+module_param(probe_skip_region, bool, 0644);
+MODULE_PARM_DESC(probe_skip_region,
+		 "Skip loadFromRegion; only run loadFromBuffer (clean first-load)");
+
+/* If set, only stage/load this app name (e.g. "uefisecapp") for timing. */
+static char probe_only[32];
+module_param_string(probe_only, probe_only, sizeof(probe_only), 0644);
+MODULE_PARM_DESC(probe_only,
+		 "If non-empty, only load this app via region probe");
+
+/* Disable the whole AppLoader debug probe by default. */
+static bool probe_disable = true;
+module_param(probe_disable, bool, 0644);
+MODULE_PARM_DESC(probe_disable, "Disable the AppLoader debug probe entirely");
+
+/* Skip region/buffer loads (lookup/connect only) — one probe per modprobe. */
+static bool probe_lookup_only;
+module_param(probe_lookup_only, bool, 0644);
+MODULE_PARM_DESC(probe_lookup_only,
+		 "Only run AppLoader connect/lookup; skip region/buffer loads");
+
+/*
+ * CompatAppLoader loadFromRegion probe: one full-window SHM bridge, zeroed
+ * staging, goodix first. Rules out small leftover bridges / stale tails as
+ * causes of ELF_SIGNATURE_ERROR (12).
+ */
+/*
+ * Bridge policy (module param):
+ *  0 = bridge PAGE_ALIGN(fw) only (matches the successful MAP_REGION path)
+ *  1 = bridge the whole 20MiB staging window once (rules out small leftover)
+ */
+static int probe_full_window_bridge = 1;
+module_param_named(probe_full_window_bridge, probe_full_window_bridge, int,
+		   0644);
+
+static void qcomtee_probe_region_apps(struct qcomtee_object_invoke_ctx *oic,
+				      struct qcomtee_object *loader,
+				      struct device *dev, u32 uid)
+{
+	static const struct {
+		const char *app;
+		const char *fw;
+		const char *only; /* match probe_only; NULL = use app name */
+	} apps[] = {
+		{ "hdcp1", "hdcp1.mbn", NULL },
+		/* Negative control: same name to TZ, corrupted hashed segment. */
+		{ "hdcp1", "hdcp1_bad.mbn", "hdcp1_bad" },
+		{ "goodixfp64", "goodixfp64.mbn", NULL },
+		{ "cmnlib64", "cmnlib64.mbn", NULL },
+		{ "uefisecapp", "uefisecapp.mbn", NULL },
+	};
+	struct reserved_mem *rmem;
+	struct device_node *np;
+	phys_addr_t stage_phys;
+	phys_addr_t stage_size;
+	bool loaded = false;
+	bool window_bridged = false;
+	u64 bridge = 0;
+	void *stage;
+	unsigned int i;
+	int ret;
+
+	np = of_find_node_by_path("/reserved-memory/qseecom-region");
+	if (!np) {
+		pr_info("qseecom-region not found, skipping region probe\n");
+		return;
+	}
+	rmem = of_reserved_mem_lookup(np);
+	of_node_put(np);
+	if (!rmem) {
+		pr_info("qseecom-region not found, skipping region probe\n");
+		return;
+	}
+	stage_phys = rmem->base;
+	stage_size = rmem->size;
+	pr_info("qseecom-region base %pap size %pap\n", &stage_phys,
+		&stage_size);
+
+	stage = memremap(stage_phys, stage_size, MEMREMAP_WC);
+	if (!stage)
+		return;
+
+	if (probe_full_window_bridge) {
+		ret = qcom_scm_shm_bridge_create(stage_phys | QCOM_SCM_PERM_RW,
+						 stage_phys | QCOM_SCM_PERM_RW,
+						 stage_size | (1ULL << 9),
+						 QCOM_SCM_VMID_HLOS, &bridge);
+		pr_info("UID %u stage bridge %pap/%pap: %d handle %#llx\n",
+			uid, &stage_phys, &stage_size, ret, bridge);
+		if (ret && ret != -EEXIST)
+			goto out_unmap;
+		if (ret == -EEXIST)
+			bridge = 0;
+		window_bridged = true;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(apps); i++) {
+		const struct firmware *fw = NULL;
+		struct qcomtee_object *mem_obj = NULL;
+		/* +1 so memset leaves a trailing QCOMTEE_ARG_TYPE_INV. */
+		struct qcomtee_arg u[4];
+		u8 digest[SHA256_DIGEST_SIZE];
+		size_t img_size;
+		u64 per_bridge = 0;
+		int result;
+
+		/* uefisecapp is last; skip unless explicitly requested. */
+		if (!strcmp(apps[i].app, "uefisecapp") && !probe_uefisecapp)
+			continue;
+		{
+			const char *key = apps[i].only ? apps[i].only : apps[i].app;
+
+			if (probe_only[0] && strcmp(key, probe_only))
+				continue;
+			/* Without probe_only, skip negative-control / cmnlib entries. */
+			if (!probe_only[0] && apps[i].only)
+				continue;
+			if (!probe_only[0] && !strcmp(apps[i].app, "cmnlib64"))
+				continue;
+		}
+
+		ret = request_firmware(&fw, apps[i].fw, dev);
+		if (ret) {
+			pr_info("UID %u: no %s (%d)\n", uid, apps[i].fw, ret);
+			continue;
+		}
+
+		img_size = PAGE_ALIGN(fw->size);
+		if (img_size > stage_size) {
+			release_firmware(fw);
+			continue;
+		}
+
+		/* Wipe the window so the last page has no stale tail. */
+		memset(stage, 0, stage_size);
+		memcpy(stage, fw->data, fw->size);
+		wmb();
+
+		sha256(stage, fw->size, digest);
+		pr_info("%s staged: %zu bytes, map len %#zx, sha256 %32phN\n",
+			apps[i].fw, fw->size, img_size, digest);
+		pr_info("%s head %16phN tail %16phN\n", apps[i].fw,
+			stage, (u8 *)stage + fw->size - 16);
+		release_firmware(fw);
+
+		if (!window_bridged) {
+			ret = qcom_scm_shm_bridge_create(
+				stage_phys | QCOM_SCM_PERM_RW,
+				stage_phys | QCOM_SCM_PERM_RW,
+				img_size | (1ULL << 9),
+				QCOM_SCM_VMID_HLOS, &per_bridge);
+			pr_info("UID %u heap bridge %pap/%zx: %d handle %#llx\n",
+				uid, &stage_phys, img_size, ret, per_bridge);
+			if (ret && ret != -EEXIST) {
+				continue;
+			}
+			if (ret == -EEXIST)
+				per_bridge = 0;
+			if (!bridge)
+				bridge = per_bridge;
+		}
+
+		ret = qcomtee_memobj_from_phys(&mem_obj, stage_phys, img_size);
+		if (ret) {
+			pr_info("UID %u memobj %d\n", uid, ret);
+			continue;
+		}
+
+		memset(u, 0, sizeof(u));
+		if (uid == QCOMTEE_CAPPLOADER_UID) {
+			/* IAppLoader_loadFromRegion: IO mem, OO controller. */
+			u[0].o = mem_obj;
+			u[0].type = QCOMTEE_ARG_TYPE_IO;
+			u[1].type = QCOMTEE_ARG_TYPE_OO;
+			ret = qcomtee_object_do_invoke(oic, loader,
+				QCOMTEE_IAPPLOADER_OP_LOAD_FROM_REGION,
+				u, &result);
+			pr_info("UID %u loadFromRegion %s (%zu): ret=%d result=%d oo=%s\n",
+				uid, apps[i].fw, img_size, ret, result,
+				u[1].o ? "yes" : "no");
+			if (ret || result) {
+				if (u[1].o)
+					qcomtee_object_put(u[1].o);
+				qcomtee_object_put(mem_obj);
+				break; /* poisoned session */
+			}
+			/* Keep controller alive so TZ does not unload the app. */
+		} else {
+			/* Compat: IB name, IO mem, OO app. */
+			u[0].b.addr = (void *)apps[i].app;
+			u[0].b.size = strlen(apps[i].app);
+			u[0].type = QCOMTEE_ARG_TYPE_IB;
+			u[1].o = mem_obj;
+			u[1].type = QCOMTEE_ARG_TYPE_IO;
+			u[2].type = QCOMTEE_ARG_TYPE_OO;
+			ret = qcomtee_object_do_invoke(oic, loader,
+				QCOMTEE_COMPAT_APPLOADER_OP_LOAD_FROM_REGION,
+				u, &result);
+			pr_info("UID %u loadFromRegion %s (%zu): ret=%d result=%d oo=%s\n",
+				uid, apps[i].fw, img_size, ret, result,
+				u[2].o ? "yes" : "no");
+			if (ret || result) {
+				if (u[2].o)
+					qcomtee_object_put(u[2].o);
+				qcomtee_object_put(mem_obj);
+				break; /* poisoned session */
+			}
+		}
+		loaded = true;
+		/* Leak controller + memobj refs until rmmod (persistence test). */
+	}
+
+	if (bridge && !loaded)
+		qcom_scm_shm_bridge_delete(bridge);
+
+out_unmap:
+	memunmap(stage);
+}
+
+/*
+ * loadFromBuffer for both loaders. UID 122: Compat
+ * ObjectCounts_pack(2,1,0,1). UID 3: IAppLoader_loadFromBuffer
+ * ObjectCounts_pack(1,0,0,1) — IB image, OO controller (no name).
+ * Only for small images that fit in tee_shm inbound.
+ */
+static void qcomtee_probe_load_from_buffer(struct qcomtee_object_invoke_ctx *oic,
+					   struct qcomtee_object *loader,
+					   struct device *dev, u32 uid)
+{
+	static const char app[] = "hdcp1";
+	const struct firmware *fw = NULL;
+	struct qcomtee_arg u[5];
+	u8 *img_copy = NULL;
+	char dist[64];
+	size_t img_len;
+	int ret, result;
+
+	if (uid != QCOMTEE_CQSEECOM_COMPAT_APPLOADER_UID &&
+	    uid != QCOMTEE_CAPPLOADER_UID)
+		return;
+
+	ret = request_firmware(&fw, "hdcp1.mbn", dev);
+	if (ret) {
+		pr_info("UID %u loadFromBuffer: no hdcp1.mbn (%d)\n", uid, ret);
+		return;
+	}
+	img_len = fw->size;
+	img_copy = kmemdup(fw->data, img_len, GFP_KERNEL);
+	release_firmware(fw);
+	if (!img_copy)
+		return;
+
+	memset(u, 0, sizeof(u));
+	memset(dist, 0, sizeof(dist));
+
+	if (uid == QCOMTEE_CAPPLOADER_UID) {
+		u[0].b.addr = img_copy;
+		u[0].b.size = img_len;
+		u[0].type = QCOMTEE_ARG_TYPE_IB;
+		u[1].type = QCOMTEE_ARG_TYPE_OO;
+		ret = qcomtee_object_do_invoke(oic, loader,
+				QCOMTEE_IAPPLOADER_OP_LOAD_FROM_BUFFER,
+				u, &result);
+		pr_info("UID %u loadFromBuffer hdcp1.mbn (%zu): ret=%d result=%d oo=%s\n",
+			uid, img_len, ret, result, u[1].o ? "yes" : "no");
+		if (u[1].o)
+			qcomtee_object_put(u[1].o);
+	} else {
+		u[0].b.addr = img_copy;
+		u[0].b.size = img_len;
+		u[0].type = QCOMTEE_ARG_TYPE_IB;
+		u[1].b.addr = (void *)app;
+		u[1].b.size = strlen(app);
+		u[1].type = QCOMTEE_ARG_TYPE_IB;
+		u[2].b.addr = dist;
+		u[2].b.size = sizeof(dist);
+		u[2].type = QCOMTEE_ARG_TYPE_OB;
+		u[3].type = QCOMTEE_ARG_TYPE_OO;
+		ret = qcomtee_object_do_invoke(oic, loader,
+				QCOMTEE_COMPAT_APPLOADER_OP_LOAD_FROM_BUFFER,
+				u, &result);
+		pr_info("UID %u loadFromBuffer hdcp1.mbn (%zu): ret=%d result=%d oo=%s dist='%s'\n",
+			uid, img_len, ret, result, u[3].o ? "yes" : "no",
+			dist);
+		if (u[3].o)
+			qcomtee_object_put(u[3].o);
+	}
+
+	kfree(img_copy);
+}
+
+/*
+ * AppLoader probe: runs once at probe with the privileged client env;
+ * failures are logged and ignored. Classic APP_START is parked; this path
+ * is what Android uses for goodixfp64 (CompatAppLoader UID 122).
+ */
+static void qcomtee_probe_apploader(struct tee_context *ctx, struct device *dev)
+{
+	static const char *const names[] = {
+		"uefisecapp", "qcom.tz.uefisecapp", "goodixfp64",
+		"cmnlib64", "cmnlib", "keymaster64", "gatekeeper",
+		"qseecom_sample_app64", "hdcp1", "soter64",
+	};
+	static const u32 uids[] = {
+		QCOMTEE_CAPPLOADER_UID,
+		QCOMTEE_CQSEECOM_COMPAT_APPLOADER_UID,
+	};
+	struct qcomtee_object *client_env, *loader;
+	struct qcomtee_object_invoke_ctx *oic;
+	struct qcomtee_arg u[5];
+	unsigned int i, ui;
+	u32 uid;
+	int ret, result;
+
+	if (probe_disable)
+		return;
+
+	oic = qcomtee_object_invoke_ctx_alloc(ctx);
+	if (!oic)
+		return;
+
+	client_env = qcomtee_object_get_client_env(oic);
+	if (client_env == NULL_QCOMTEE_OBJECT) {
+		pr_info("qcomtee: AppLoader probe: no client env\n");
+		kfree(oic);
+		return;
+	}
+
+	for (ui = 0; ui < ARRAY_SIZE(uids); ui++) {
+		uid = uids[ui];
+		loader = qcomtee_object_get_service(oic, client_env, uid);
+		if (loader == NULL_QCOMTEE_OBJECT) {
+			pr_info("qcomtee: AppLoader UID %u: open failed\n",
+				uid);
+			continue;
+		}
+		pr_info("qcomtee: AppLoader UID %u: open ok\n", uid);
+
+		for (i = 0; i < ARRAY_SIZE(names); i++) {
+			memset(u, 0, sizeof(u));
+			u[0].b.addr = (void *)names[i];
+			u[0].b.size = strlen(names[i]);
+			u[0].type = QCOMTEE_ARG_TYPE_IB;
+			u[1].type = QCOMTEE_ARG_TYPE_OO;
+
+			if (uid == QCOMTEE_CAPPLOADER_UID) {
+				ret = qcomtee_object_do_invoke(oic, loader,
+					QCOMTEE_IAPPLOADER_OP_CONNECT, u,
+					&result);
+				pr_info("qcomtee: UID %u connect '%s': ret=%d result=%d oo=%s\n",
+					uid, names[i], ret, result,
+					u[1].o ? "yes" : "no");
+				if (u[1].o)
+					qcomtee_object_put(u[1].o);
+
+				memset(u, 0, sizeof(u));
+				u[0].b.addr = (void *)names[i];
+				u[0].b.size = strlen(names[i]);
+				u[0].type = QCOMTEE_ARG_TYPE_IB;
+				u[1].type = QCOMTEE_ARG_TYPE_OO;
+				ret = qcomtee_object_do_invoke(oic, loader,
+					QCOMTEE_IAPPLOADER_OP_LOAD_EMBEDDED, u,
+					&result);
+				pr_info("qcomtee: UID %u loadEmbedded '%s': ret=%d result=%d oo=%s\n",
+					uid, names[i], ret, result,
+					u[1].o ? "yes" : "no");
+				if (u[1].o)
+					qcomtee_object_put(u[1].o);
+			} else {
+				ret = qcomtee_object_do_invoke(oic, loader,
+					QCOMTEE_COMPAT_APPLOADER_OP_LOOKUP_TA,
+					u, &result);
+				pr_info("qcomtee: UID %u lookupTA '%s': ret=%d result=%d oo=%s\n",
+					uid, names[i], ret, result,
+					u[1].o ? "yes" : "no");
+				if (u[1].o)
+					qcomtee_object_put(u[1].o);
+			}
+		}
+
+		if (!probe_lookup_only) {
+			/* One load family per modprobe — avoid poisoned-session 12s. */
+			if (!probe_skip_region &&
+			    (uid == QCOMTEE_CAPPLOADER_UID ||
+			     uid == QCOMTEE_CQSEECOM_COMPAT_APPLOADER_UID))
+				qcomtee_probe_region_apps(oic, loader, dev,
+							  uid);
+
+			if (probe_load_from_buffer)
+				qcomtee_probe_load_from_buffer(oic, loader,
+							       dev, uid);
+		}
+
+		qcomtee_object_put(loader);
+	}
+
+	qcomtee_object_put(client_env);
+	kfree(oic);
+}
+
 static const struct tee_driver_ops qcomtee_ops = {
 	.get_version = qcomtee_get_version,
 	.open = qcomtee_open,
@@ -760,6 +1194,8 @@ static int qcomtee_probe(struct platform_device *pdev)
 		QTEE_VERSION_GET_MAJOR(qcomtee->qtee_version),
 		QTEE_VERSION_GET_MINOR(qcomtee->qtee_version),
 		QTEE_VERSION_GET_PATCH(qcomtee->qtee_version));
+
+	qcomtee_probe_apploader(qcomtee->ctx, &pdev->dev);
 
 	return 0;
 

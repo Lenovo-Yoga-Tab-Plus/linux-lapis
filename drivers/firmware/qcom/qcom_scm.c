@@ -126,6 +126,7 @@ enum qcom_scm_qseecom_tz_cmd_app {
 	QSEECOM_TZ_CMD_APP_SEND			= 1,
 	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
+	QSEECOM_TZ_CMD_APP_REGION		= 5,
 };
 
 enum qcom_scm_qseecom_tz_cmd_listener {
@@ -2189,7 +2190,8 @@ static int qcom_scm_qseecom_listener_respond(u32 id, u32 status,
  * unknown listener id is still answered, with a failure, which the app can at
  * least handle.
  */
-static int qcom_scm_qseecom_service_listeners(struct qcom_scm_qseecom_resp *res)
+static int qcom_scm_qseecom_service_listeners(struct qcom_scm_qseecom_resp *res,
+					      bool from_smcinvoke)
 {
 	struct qcom_scm_qseecom_listener *listener;
 	unsigned int rounds = 0;
@@ -2200,7 +2202,8 @@ static int qcom_scm_qseecom_service_listeners(struct qcom_scm_qseecom_resp *res)
 	lockdep_assert_held(&qcom_scm_qseecom_call_lock);
 
 	while (res->result == QSEECOM_RESULT_INCOMPLETE) {
-		if (res->resp_type != QSEECOM_SCM_RES_QSEOS_LISTENER_ID) {
+		/* SMCInvoke carries its object result here, not a QSEECOM tag. */
+		if (!from_smcinvoke && res->resp_type != QSEECOM_SCM_RES_QSEOS_LISTENER_ID) {
 			/*
 			 * No listener id to answer with, so the application
 			 * stays parked in TZ and every later QSEECOM call
@@ -2314,7 +2317,7 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 	mutex_lock(&qcom_scm_qseecom_call_lock);
 	status = __qcom_scm_qseecom_call(desc, res);
 	if (!status)
-		status = qcom_scm_qseecom_service_listeners(res);
+		status = qcom_scm_qseecom_service_listeners(res, false);
 	mutex_unlock(&qcom_scm_qseecom_call_lock);
 
 	dev_dbg(__scm->dev, "%s: owner=%x, svc=%x, cmd=%x, result=%lld, type=%llx, data=%llx\n",
@@ -2475,6 +2478,30 @@ static int qcom_scm_qseecom_get_version(u32 *version)
 	return 0;
 }
 
+int qcom_scm_qseecom_dbg_call(u32 owner, u32 svc, u32 cmd, u32 arginfo,
+			      const u64 *args, u64 *result)
+{
+	struct qcom_scm_desc desc = {};
+	struct qcom_scm_qseecom_resp res = {};
+	int ret, i;
+
+	desc.owner = owner;
+	desc.svc = svc;
+	desc.cmd = cmd;
+	desc.arginfo = arginfo;
+	for (i = 0; i < 4; i++)
+		desc.args[i] = args[i];
+
+	ret = qcom_scm_qseecom_call(&desc, &res);
+
+	result[0] = res.result;
+	result[1] = res.resp_type;
+	result[2] = res.data;
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_dbg_call);
+
 /**
  * qcom_scm_qseecom_app_get_id() - Query the app ID for a given QSEE app name.
  * @app_name: The name of the app.
@@ -2534,6 +2561,62 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
+
+/**
+ * qcom_scm_qseecom_notify_apps_region() - Tell QTEE where to place loaded apps.
+ * @phys: Physical base of the secure apps region.
+ * @size: Size of that region in bytes.
+ *
+ * Android's qseecom sends this once at probe unless ABL already did
+ * (qcom,appsbl-qseecom-support). Without it APP_START returns -ENOMEM even
+ * when the staging buffer is correctly bridged. Linux EFI boot may skip the
+ * ABL path that performs the notify, so the TEE driver calls this itself.
+ *
+ * Return: Zero on success, nonzero on failure.
+ */
+int qcom_scm_qseecom_notify_apps_region(phys_addr_t phys, size_t size)
+{
+	struct qcom_scm_qseecom_resp res = {};
+	struct qcom_scm_desc desc = {};
+	int status;
+
+	if (!phys || !size)
+		return -EINVAL;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
+	desc.cmd = QSEECOM_TZ_CMD_APP_REGION;
+	/*
+	 * TZ_OS_APP_REGION_NOTIFICATION is BUF_RW + VAL: the physical base
+	 * of the carveout is described as a buffer, not a plain value.
+	 * Passing VAL+VAL made TZ return -EINVAL (-22) on this firmware.
+	 */
+	desc.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_RW, QCOM_SCM_VAL);
+	desc.args[0] = phys;
+	desc.args[1] = size;
+
+	dev_info(__scm->dev,
+		 "qseecom: apps region notify phys %pap size 0x%zx (rw+val)\n",
+		 &phys, size);
+
+	status = qcom_scm_qseecom_call(&desc, &res);
+	if (status) {
+		dev_err(__scm->dev,
+			"qseecom: apps region notify failed %d result %#llx\n",
+			status, res.result);
+		return status;
+	}
+
+	if (res.result != QSEECOM_RESULT_SUCCESS) {
+		dev_err(__scm->dev,
+			"qseecom: apps region rejected: result %llu type %llu data %llu\n",
+			res.result, res.resp_type, res.data);
+		return -EIO;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_notify_apps_region);
 
 /**
  * qcom_scm_qseecom_app_load() - Load a QSEE app from an image.
@@ -2728,6 +2811,7 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
 	{ .compatible = "huawei,gaokun3" },
 	{ .compatible = "lenovo,flex-5g" },
 	{ .compatible = "lenovo,ideacentre-mini-01q8x10" },
+	{ .compatible = "lenovo,tb520fu" },
 	{ .compatible = "lenovo,thinkbook-16" },
 	{ .compatible = "lenovo,thinkpad-t14s" },
 	{ .compatible = "lenovo,thinkpad-x13s", },
@@ -2867,6 +2951,36 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 
 #endif /* CONFIG_QCOM_QSEECOM */
 
+/* A legacy listener interruption is not a completed object invocation.
+ * Preserve all three SCM returns until the listener has resumed the app. */
+static int qcom_scm_qtee_finish(struct qcom_scm_res *raw)
+{
+	if (raw->result[0] == QSEECOM_RESULT_BLOCKED_ON_LISTENER)
+		return -EBUSY;
+	if (raw->result[0] != QSEECOM_RESULT_INCOMPLETE)
+		return 0;
+#ifdef CONFIG_QCOM_QSEECOM
+	{
+		struct qcom_scm_qseecom_resp res = {
+			.result = raw->result[0],
+			.resp_type = raw->result[1],
+			.data = raw->result[2],
+		};
+		int ret;
+
+		mutex_lock(&qcom_scm_qseecom_call_lock);
+		ret = qcom_scm_qseecom_service_listeners(&res, true);
+		mutex_unlock(&qcom_scm_qseecom_call_lock);
+		raw->result[0] = res.result;
+		raw->result[1] = res.resp_type;
+		raw->result[2] = res.data;
+		return ret;
+	}
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
 /**
  * qcom_scm_qtee_invoke_smc() - Invoke a QTEE object.
  * @inbuf: start address of memory area used for inbound buffer.
@@ -2900,6 +3014,8 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
 	int ret;
 
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	if (!ret)
+		ret = qcom_scm_qtee_finish(&res);
 	if (ret)
 		return ret;
 
@@ -2939,6 +3055,8 @@ int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
 	int ret;
 
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	if (!ret)
+		ret = qcom_scm_qtee_finish(&res);
 	if (ret)
 		return ret;
 

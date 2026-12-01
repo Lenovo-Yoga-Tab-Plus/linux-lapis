@@ -354,17 +354,43 @@
 		};
 
 		/*
-		 * Staging heap for QSEE trusted-app images. The secure world
-		 * accepts an image only from a 4 MiB-aligned region that has
-		 * been shared as a whole, which is how Android's qseecom
-		 * driver publishes qseecom_ta_region (16 MiB).
+		 * Android's qseecom publishes two 4 MiB-aligned heaps to TZ
+		 * at probe and keeps both bridged for the driver's lifetime:
+		 * qseecom_region (20 MiB) for HLOS to stage signed images,
+		 * and qseecom_ta_region (16 MiB) for TZ's own app allocations.
+		 * APP_START returns -ENOMEM when the image is handed over
+		 * from anywhere else, or when the TA heap was never shared.
+		 *
+		 * alloc-ranges matches Android (dtb_06): keep both heaps below
+		 * 4 GiB. Dynamic no-map allocation without that constraint
+		 * landed at 0xbfdc00000+ and APP_START failed with -ENOMEM
+		 * despite a valid SHM bridge.
+		 *
+		 * These are no-map carveouts rather than reusable CMA so the
+		 * staging CPU map cannot race with the page allocator.
 		 */
+		qseecom_mem: qseecom-region {
+			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
+			size = <0x0 0x1400000>;
+			alignment = <0x0 0x400000>;
+			no-map;
+		};
+
 		qseecom_ta_mem: qseecom-ta-region {
-			compatible = "shared-dma-pool";
 			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
 			size = <0x0 0x1000000>;
 			alignment = <0x0 0x400000>;
-			reusable;
+			no-map;
+		};
+
+		/*
+		 * TZ's TA load arena. Android's ABL notifies this under
+		 * appsbl-qseecom-support; keep the carveout so Linux cannot
+		 * reclaim it, and so the TEE driver can re-notify on EFI boot.
+		 */
+		trusted_apps_mem: trusted-apps-region@e9500000 {
+			reg = <0x0 0xe9500000 0x0 0x1200000>;
+			no-map;
 		};
 	};
 
@@ -372,6 +398,11 @@
 		compatible = "gunyah-cma-vm-mem";
 		memory-region = <&gunyah_cma_mem>;
 		memory-region-names = "system-cma";
+	};
+
+	qseecom_heap: qseecom-heap {
+		compatible = "qcom,qseecom-heap";
+		memory-region = <&qseecom_mem>;
 	};
 
 	qseecom_ta_heap: qseecom-ta-heap {

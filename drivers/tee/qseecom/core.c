@@ -32,6 +32,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/firmware.h>
+#include <linux/io.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -64,12 +65,58 @@ int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
 			       u64 ipfn_and_s_perm_flags, u64 size_and_flags,
 			       u64 ns_vmids, u64 *handle);
 int qcom_scm_shm_bridge_delete(u64 handle);
+int qcom_scm_shm_bridge_delete(u64 handle);
+
+/* Physical alignment TZ requires of an application image / heap base. */
+#define QSEECOM_TEE_IMAGE_ALIGN		SZ_4M
+
+/* 0 = working heap (default), 1 = TA heap */
+static int qseecom_stage_from_ta_heap;
+module_param_named(stage_from_ta_heap, qseecom_stage_from_ta_heap, int, 0644);
+MODULE_PARM_DESC(stage_from_ta_heap,
+		 "Stage TA images from the TA heap instead of the working heap");
+
+/*
+ * Android pins qseecom CMA heaps below 4 GiB (alloc-ranges). Our dynamic
+ * no-map carveouts landed above 4 GiB and APP_START returns -ENOMEM there
+ * even with a valid 4 MiB-aligned SHM bridge. This path dma_allocs below
+ * 4 GiB, bridges that buffer, and loads — for live experiments without a
+ * DTB reboot.
+ */
+static int qseecom_stage_via_dma;
+module_param_named(stage_via_dma, qseecom_stage_via_dma, int, 0644);
+MODULE_PARM_DESC(stage_via_dma,
+		 "Stage TA images from a 32-bit dma_alloc buffer instead of reserved heaps");
+
+/*
+ * Android's qtee_shmbridge on Gunyah platforms (qcom,support-hypervisor)
+ * ORs SELF_OWNER and HLOS RW into size_and_flags beyond the VM count:
+ *   size | (ns_vmid_num << 9) | (1 << 1) | ((PERM_R|PERM_W) << 2)
+ * Without those bits, create can still return 0 while TZ APP_START sees
+ * the buffer as unreachable and answers -ENOMEM. TB520FU runs Gunyah
+ * (/dev/gunyah) even when the Android DT omits the property.
+ */
+#define QSEECOM_TEE_SHM_NUM_VM_SHIFT	9
+#define QSEECOM_TEE_SHM_SELF_OWNER	BIT(1)
+#define QSEECOM_TEE_SHM_HYP_RW		((u64)(QCOM_SCM_PERM_RW) << 2)
+
+/* TB520FU Android DT omits qcom,support-hypervisor; hyp flags return 17. */
+static int qseecom_bridge_hyp;
+module_param_named(bridge_hyp, qseecom_bridge_hyp, int, 0644);
+MODULE_PARM_DESC(bridge_hyp,
+		 "OR Gunyah self-owner flags into SHM bridge size_and_flags (default 0)");
 
 static int qseecom_tee_bridge_create(phys_addr_t paddr, size_t size, u64 *handle)
 {
+	u64 size_and_flags = size | (1ULL << QSEECOM_TEE_SHM_NUM_VM_SHIFT);
+
+	if (qseecom_bridge_hyp)
+		size_and_flags |= QSEECOM_TEE_SHM_SELF_OWNER |
+				  QSEECOM_TEE_SHM_HYP_RW;
+
 	return qcom_scm_shm_bridge_create(paddr | QCOM_SCM_PERM_RW,
 					  paddr | QCOM_SCM_PERM_RW,
-					  size | (1ULL << 9),
+					  size_and_flags,
 					  QCOM_SCM_VMID_HLOS, handle);
 }
 
@@ -88,9 +135,6 @@ static int qseecom_tee_bridge_create(phys_addr_t paddr, size_t size, u64 *handle
 #define QSEECOM_TEE_POOL_INITIAL	SZ_1M
 #define QSEECOM_TEE_POOL_INCREMENT	SZ_1M
 #define QSEECOM_TEE_POOL_MAX		SZ_32M
-
-/* Physical alignment TZ requires of an application image. */
-#define QSEECOM_TEE_IMAGE_ALIGN		SZ_4M
 
 /* Sanity bound on one invoke's staging buffer, request plus response plus
  * every patched buffer.
@@ -161,6 +205,13 @@ struct qseecom_tee_supp {
  * @apps:        Applications this driver loaded, since TZ will not resolve
  *               them by name afterwards.
  * @supp:        Supplicant state.
+ * @ta_bridge:   SHM bridge over the 16 MiB TA heap; TZ allocates into it.
+ * @mem_bridge:  SHM bridge over the 20 MiB working heap; images are staged
+ *               here. Both stay up for the life of the driver, matching
+ *               Android's qseecom probe.
+ * @stage_phys:  Physical base of the working heap (4 MiB aligned).
+ * @stage_virt:  CPU mapping of that heap, or NULL when absent.
+ * @stage_size:  Size of the working heap.
  */
 struct qseecom_tee {
 	struct device *dev;
@@ -172,6 +223,16 @@ struct qseecom_tee {
 	struct mutex apps_lock;
 	u32 next_app_gen;
 	struct list_head apps;
+	u64 ta_bridge;
+	u64 mem_bridge;
+	bool ta_bridge_valid;
+	bool mem_bridge_valid;
+	phys_addr_t stage_phys;
+	void *stage_virt;
+	size_t stage_size;
+	phys_addr_t ta_phys;
+	void *ta_virt;
+	size_t ta_size;
 };
 
 /**
@@ -1472,17 +1533,12 @@ static int qseecom_tee_supp_load_app(struct tee_context *ctx,
 	u32 app_gen = 0;
 	struct qseecom_tee_context *ctxdata = ctx->data;
 	struct qseecom_tee *qtee = ctxdata->qtee;
-	struct device_node *heap_np = NULL, *mem_np = NULL;
-	struct reserved_mem *rmem = NULL;
 	char fw_name[QSEECOM_TEE_MAX_APP_NAME + sizeof(".mdt")];
 	char app_name[QSEECOM_TEE_MAX_APP_NAME];
 	size_t img_len, mdt_len;
 	phys_addr_t img_phys;
 	const struct firmware *fw;
-	void *aligned, *aux = NULL;
-	struct qcom_tzmem_pool *aux_pool = NULL;
-	u64 bridge_handle = 0;
-	bool bridge_valid = false;
+	void *aligned;
 	bool split;
 	ssize_t len;
 	u32 app_id;
@@ -1525,57 +1581,127 @@ static int qseecom_tee_supp_load_app(struct tee_context *ctx,
 	img_len = len;
 
 	/*
-	 * Android's qseecom driver publishes two regions to QTEE at probe: the
-	 * 16 MiB TA heap, which TZ uses for its own app allocations, and the
-	 * 20 MiB qseecom working region, from which HLOS stages the signed
-	 * image. Mirror that layout. Putting the image in the TA heap instead
-	 * leaves TZ with nowhere to load it and APP_START returns -ENOMEM.
+	 * Stage at the base of a heap that probe already bridged. The address
+	 * passed to APP_START must be both 4 MiB aligned and the base of a
+	 * registered SHM bridge; aligning inside a larger buffer breaks the
+	 * base match and TZ answers -ENOMEM.
+	 *
+	 * stage_via_dma overrides the reserved heaps: allocate below 4 GiB,
+	 * create a bridge whose base is the image address, then tear it down
+	 * after the SMC. Android's qseecom heaps are constrained the same way.
 	 */
-	ret = qcom_scm_shm_bridge_enable(qtee->dev);
-	if (ret && ret != -EOPNOTSUPP)
-		goto out_release;
+	if (qseecom_stage_via_dma) {
+		size_t alloc_size = ALIGN(img_len, QSEECOM_TEE_IMAGE_ALIGN) +
+				    QSEECOM_TEE_IMAGE_ALIGN;
+		dma_addr_t dma_handle;
+		phys_addr_t dma_phys, bridge_phys;
+		void *dma_virt;
+		u64 bridge = 0;
+		size_t bridge_size;
+		size_t offset;
 
-	heap_np = of_find_compatible_node(NULL, NULL, "qcom,qseecom-ta-heap");
-	if (heap_np) {
-		mem_np = of_parse_phandle(heap_np, "memory-region", 0);
-		rmem = mem_np ? of_reserved_mem_lookup(mem_np) : NULL;
-		if (rmem && IS_ALIGNED(rmem->base, QSEECOM_TEE_IMAGE_ALIGN)) {
-			ret = qseecom_tee_bridge_create(rmem->base, rmem->size,
-							&bridge_handle);
-			if (ret)
-				goto out_free_stage;
-			bridge_valid = true;
-		}
-	}
-
-	{
-		struct qcom_tzmem_pool_config aux_config = {
-			.policy = QCOM_TZMEM_POLICY_STATIC,
-			.initial_size = 20 * SZ_1M,
-			.max_size = 20 * SZ_1M,
-		};
-
-		aux_pool = qcom_tzmem_pool_new(&aux_config);
-		if (IS_ERR(aux_pool)) {
-			ret = PTR_ERR(aux_pool);
-			aux_pool = NULL;
-			goto out_free_stage;
+		ret = dma_set_coherent_mask(qtee->dev, DMA_BIT_MASK(32));
+		if (ret) {
+			dev_err(qtee->dev,
+				"cannot limit staging DMA to 32 bits: %d\n",
+				ret);
+			goto out_release;
 		}
 
-		aux = qcom_tzmem_alloc(aux_pool, 20 * SZ_1M, GFP_KERNEL);
-		if (!aux) {
+		dma_virt = dma_alloc_coherent(qtee->dev, alloc_size,
+					     &dma_handle, GFP_KERNEL);
+		if (!dma_virt) {
 			ret = -ENOMEM;
-			goto out_free_stage;
+			goto out_release;
 		}
 
-		/* qcom_tzmem_pool_new() already bridged this whole area. */
-		img_phys = ALIGN(qcom_tzmem_to_phys(aux),
-				 QSEECOM_TEE_IMAGE_ALIGN);
-		aligned = aux + (img_phys - qcom_tzmem_to_phys(aux));
+		dma_phys = (phys_addr_t)dma_handle;
+		bridge_phys = ALIGN(dma_phys, QSEECOM_TEE_IMAGE_ALIGN);
+		offset = bridge_phys - dma_phys;
+		if (offset + img_len > alloc_size) {
+			dev_err(qtee->dev,
+				"dma staging at %pa cannot fit 4 MiB align for %zu bytes\n",
+				&dma_phys, img_len);
+			ret = -ENOMEM;
+			goto out_dma_free;
+		}
 
-		dev_info(qtee->dev, "staging '%s' at %pa via tzmem bridge\n",
-			 app_name, &img_phys);
+		aligned = dma_virt + offset;
+		img_phys = bridge_phys;
+		bridge_size = ALIGN(img_len, PAGE_SIZE);
+		memset(aligned, 0, bridge_size);
+
+		ret = qseecom_tee_bridge_create(bridge_phys, bridge_size,
+						&bridge);
+		if (ret) {
+			dev_err(qtee->dev,
+				"failed to bridge dma staging at %pa size 0x%zx: %d\n",
+				&bridge_phys, bridge_size, ret);
+			goto out_dma_free;
+		}
+
+		dev_info(qtee->dev,
+			 "staging '%s' at %pa (dma32, bridge %pa size 0x%zx)\n",
+			 app_name, &img_phys, &bridge_phys, bridge_size);
+
+		if (split) {
+			len = qcom_mdt_read_image(qtee->dev, fw, fw_name,
+						  aligned, img_len);
+		} else {
+			memcpy(aligned, fw->data, img_len);
+			len = img_len;
+		}
+
+		if (len < 0) {
+			ret = len;
+		} else {
+			/* dma_alloc_coherent is uncached; still drain the store buffer. */
+			wmb();
+			ret = qcom_scm_qseecom_app_load(img_phys, mdt_len,
+							img_len, &app_id);
+		}
+
+		qcom_scm_shm_bridge_delete(bridge);
+out_dma_free:
+		dma_free_coherent(qtee->dev, alloc_size, dma_virt, dma_handle);
+		goto out_release;
 	}
+
+	if (qseecom_stage_from_ta_heap) {
+		if (!qtee->ta_virt || !qtee->ta_bridge_valid) {
+			dev_err(qtee->dev, "no TA heap to stage '%s'\n",
+				app_name);
+			ret = -ENODEV;
+			goto out_release;
+		}
+		if (img_len > qtee->ta_size) {
+			ret = -EFBIG;
+			goto out_release;
+		}
+		img_phys = qtee->ta_phys;
+		aligned = qtee->ta_virt;
+		memset(aligned, 0, qtee->ta_size);
+	} else {
+		if (!qtee->stage_virt || !qtee->mem_bridge_valid) {
+			dev_err(qtee->dev,
+				"no qseecom working heap to stage '%s'\n",
+				app_name);
+			ret = -ENODEV;
+			goto out_release;
+		}
+		if (img_len > qtee->stage_size) {
+			ret = -EFBIG;
+			goto out_release;
+		}
+		img_phys = qtee->stage_phys;
+		aligned = qtee->stage_virt;
+		memset(aligned, 0, qtee->stage_size);
+	}
+
+	dev_info(qtee->dev,
+		 "staging '%s' at %pa (%s heap, 4 MiB bridge base)\n",
+		 app_name, &img_phys,
+		 qseecom_stage_from_ta_heap ? "TA" : "working");
 
 	if (split) {
 		len = qcom_mdt_read_image(qtee->dev, fw, fw_name, aligned,
@@ -1591,18 +1717,7 @@ static int qseecom_tee_supp_load_app(struct tee_context *ctx,
 		ret = qcom_scm_qseecom_app_load(img_phys, mdt_len, img_len,
 						&app_id);
 
-out_free_stage:
-	if (aux_pool) {
-		if (aux)
-			qcom_tzmem_free(aux);
-		qcom_tzmem_pool_free(aux_pool);
-	}
-	if (bridge_valid)
-		qcom_scm_shm_bridge_delete(bridge_handle);
-	if (mem_np)
-		of_node_put(mem_np);
-	if (heap_np)
-		of_node_put(heap_np);
+out_release:
 	release_firmware(fw);
 
 	if (ret) {
@@ -1637,10 +1752,6 @@ out_free_stage:
 	arg->ret_origin = 0;
 
 	return 0;
-
-out_release:
-	release_firmware(fw);
-	return ret;
 
 err_shutdown:
 	if (qcom_scm_qseecom_app_shutdown(app_id))
@@ -1876,6 +1987,214 @@ static const struct tee_desc qseecom_tee_supp_desc = {
 	.flags = TEE_DESC_PRIVILEGED,
 };
 
+/*
+ * Look up a reserved heap by compatible, require a 4 MiB-aligned base, create
+ * a SHM bridge over the whole region, and optionally memremap it for staging.
+ * Android's qseecom does the same at probe for both qseecom_mem and
+ * qseecom_ta_mem and never tears the bridges down while the driver is bound.
+ */
+static int qseecom_tee_claim_heap(struct qseecom_tee *qtee, const char *compat,
+				  u64 *handle, bool *valid,
+				  phys_addr_t *phys, void **virt, size_t *size,
+				  bool map)
+{
+	struct device_node *heap_np, *mem_np;
+	struct reserved_mem *rmem;
+	int ret;
+
+	heap_np = of_find_compatible_node(NULL, NULL, compat);
+	if (!heap_np)
+		return -ENODEV;
+
+	mem_np = of_parse_phandle(heap_np, "memory-region", 0);
+	of_node_put(heap_np);
+	if (!mem_np)
+		return -EINVAL;
+
+	rmem = of_reserved_mem_lookup(mem_np);
+	of_node_put(mem_np);
+	if (!rmem || !rmem->base || !rmem->size)
+		return -EINVAL;
+
+	if (!IS_ALIGNED(rmem->base, QSEECOM_TEE_IMAGE_ALIGN)) {
+		dev_err(qtee->dev,
+			"%s base %pa is not 4 MiB aligned\n",
+			compat, &rmem->base);
+		return -EINVAL;
+	}
+
+	ret = qseecom_tee_bridge_create(rmem->base, rmem->size, handle);
+	if (ret) {
+		dev_err(qtee->dev,
+			"failed to bridge %s at %pa size 0x%zx: %d\n",
+			compat, &rmem->base, (size_t)rmem->size, ret);
+		return ret;
+	}
+
+	if (map) {
+		void *va = memremap(rmem->base, rmem->size, MEMREMAP_WC);
+
+		if (!va) {
+			qcom_scm_shm_bridge_delete(*handle);
+			return -ENOMEM;
+		}
+		*virt = va;
+	}
+
+	*valid = true;
+	if (phys)
+		*phys = rmem->base;
+	if (size)
+		*size = rmem->size;
+
+	dev_info(qtee->dev, "bridged %s at %pa size 0x%zx%s\n",
+		 compat, &rmem->base, (size_t)rmem->size,
+		 map ? " (staging)" : "");
+	return 0;
+}
+
+static void qseecom_tee_release_heaps(struct qseecom_tee *qtee)
+{
+	if (qtee->stage_virt) {
+		memunmap(qtee->stage_virt);
+		qtee->stage_virt = NULL;
+	}
+	if (qtee->ta_virt) {
+		memunmap(qtee->ta_virt);
+		qtee->ta_virt = NULL;
+	}
+	if (qtee->mem_bridge_valid) {
+		qcom_scm_shm_bridge_delete(qtee->mem_bridge);
+		qtee->mem_bridge_valid = false;
+	}
+	if (qtee->ta_bridge_valid) {
+		qcom_scm_shm_bridge_delete(qtee->ta_bridge);
+		qtee->ta_bridge_valid = false;
+	}
+}
+
+/*
+ * Sibling SM8650 boards (and milos) place the secure apps region here.
+ * TB520FU's Android DT omits the node because ABL notifies TZ itself
+ * (qcom,appsbl-qseecom-support); Linux EFI boot may skip that path.
+ */
+#define QSEECOM_TEE_APPS_REGION_PHYS	0xe9500000ULL
+#define QSEECOM_TEE_APPS_REGION_SIZE	0x1200000ULL
+
+/* 0 = DT/default carveout, 1 = use bridged working heap as apps region */
+static int qseecom_apps_region_from_heap;
+module_param_named(apps_region_from_heap, qseecom_apps_region_from_heap, int,
+		   0644);
+MODULE_PARM_DESC(apps_region_from_heap,
+		 "Notify TZ that the qseecom working heap is the apps region");
+
+/*
+ * ABL already notified the apps region when qcom,appsbl-qseecom-support is
+ * set. The carveout at 0xe9500000 is not HLOS memory, so a BUF_RW notify
+ * cannot be bridged and returns -22 every time. Default: skip.
+ */
+static int qseecom_skip_apps_notify = 1;
+module_param_named(skip_apps_notify, qseecom_skip_apps_notify, int, 0644);
+MODULE_PARM_DESC(skip_apps_notify,
+		 "Skip APP_REGION notify (1=default; ABL already did it)");
+
+static int qseecom_tee_notify_apps_region(struct qseecom_tee *qtee,
+					 phys_addr_t phys, size_t size)
+{
+	int ret;
+
+	if (!phys || !size)
+		return -EINVAL;
+
+	/*
+	 * Android never SHM-bridges or assign_mem's the apps carveout: it is
+	 * TZ/firmware memory outside HLOS RAM. ABL already notified it when
+	 * qcom,appsbl-qseecom-support is set; a duplicate then returns
+	 * -EINVAL. Just send the notification.
+	 */
+	ret = qcom_scm_qseecom_notify_apps_region(phys, size);
+	if (ret)
+		dev_warn(qtee->dev,
+			 "apps region notify at %pa size 0x%zx failed: %d\n",
+			 &phys, size, ret);
+	else
+		dev_info(qtee->dev,
+			 "notified apps region at %pa size 0x%zx\n",
+			 &phys, size);
+	return ret;
+}
+
+static int qseecom_tee_setup_heaps(struct qseecom_tee *qtee)
+{
+	struct device_node *np;
+	struct reserved_mem *rmem = NULL;
+	phys_addr_t apps_phys = QSEECOM_TEE_APPS_REGION_PHYS;
+	size_t apps_size = QSEECOM_TEE_APPS_REGION_SIZE;
+	int ret;
+
+	ret = qcom_scm_shm_bridge_enable(qtee->dev);
+	if (ret && ret != -EOPNOTSUPP)
+		return ret;
+
+	/*
+	 * Bridge both heaps. Stage images from the working heap by default
+	 * (Android's qseecom_mem). A module parameter can force the TA heap
+	 * for experiments when TZ rejects the working heap with -ENOMEM.
+	 */
+	ret = qseecom_tee_claim_heap(qtee, "qcom,qseecom-ta-heap",
+				     &qtee->ta_bridge,
+				     &qtee->ta_bridge_valid,
+				     &qtee->ta_phys, &qtee->ta_virt,
+				     &qtee->ta_size, true);
+	if (ret && ret != -ENODEV)
+		return ret;
+
+	ret = qseecom_tee_claim_heap(qtee, "qcom,qseecom-heap",
+				     &qtee->mem_bridge,
+				     &qtee->mem_bridge_valid,
+				     &qtee->stage_phys, &qtee->stage_virt,
+				     &qtee->stage_size, true);
+	if (ret && ret != -ENODEV) {
+		qseecom_tee_release_heaps(qtee);
+		return ret;
+	}
+
+	np = of_find_node_by_name(NULL, "trusted-apps-region");
+	if (!np)
+		np = of_find_node_by_name(NULL, "trusted_apps_region");
+	if (np) {
+		rmem = of_reserved_mem_lookup(np);
+		of_node_put(np);
+		if (rmem && rmem->base && rmem->size) {
+			apps_phys = rmem->base;
+			apps_size = rmem->size;
+		}
+	}
+
+	if (qseecom_apps_region_from_heap && qtee->mem_bridge_valid) {
+		apps_phys = qtee->stage_phys;
+		apps_size = min_t(size_t, qtee->stage_size,
+				  QSEECOM_TEE_APPS_REGION_SIZE);
+		dev_info(qtee->dev,
+			 "using working heap as apps region (%pa / 0x%zx)\n",
+			 &apps_phys, apps_size);
+	}
+
+	/*
+	 * Hand TZ its TA load arena. ABL already did this with
+	 * appsbl-qseecom-support; a Linux re-notify of the non-HLOS carveout
+	 * fails with -22. Classic APP_START is parked anyway — AppLoader is
+	 * the path for goodixfp64.
+	 */
+	if (!qseecom_skip_apps_notify)
+		qseecom_tee_notify_apps_region(qtee, apps_phys, apps_size);
+	else
+		dev_info(qtee->dev,
+			 "skipping apps region notify (ABL already registered)\n");
+
+	return 0;
+}
+
 static int qseecom_tee_probe(struct platform_device *pdev)
 {
 	struct qcom_tzmem_pool_config pool_config = {
@@ -1915,12 +2234,16 @@ static int qseecom_tee_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(qtee->pool),
 				     "failed to create shared memory pool\n");
 
+	ret = qseecom_tee_setup_heaps(qtee);
+	if (ret)
+		dev_warn(dev, "QSEECOM heap setup incomplete: %d\n", ret);
+
 	qtee->teedev = tee_device_alloc(&qseecom_tee_desc, dev, qtee->pool,
 					qtee);
 	if (IS_ERR(qtee->teedev)) {
 		ret = dev_err_probe(dev, PTR_ERR(qtee->teedev),
 				    "failed to allocate TEE device\n");
-		goto err_free_pool;
+		goto err_free_heaps;
 	}
 
 	qtee->supp_teedev = tee_device_alloc(&qseecom_tee_supp_desc, dev,
@@ -1947,7 +2270,8 @@ err_unreg_supp_teedev:
 	tee_device_unregister(qtee->supp_teedev);
 err_unreg_teedev:
 	tee_device_unregister(qtee->teedev);
-err_free_pool:
+err_free_heaps:
+	qseecom_tee_release_heaps(qtee);
 	tee_shm_pool_free(qtee->pool);
 
 	return ret;
@@ -1961,6 +2285,7 @@ static void qseecom_tee_remove(struct platform_device *pdev)
 	tee_device_unregister(qtee->supp_teedev);
 	tee_device_unregister(qtee->teedev);
 	tee_shm_pool_free(qtee->pool);
+	qseecom_tee_release_heaps(qtee);
 
 	/*
 	 * The applications themselves stay loaded in TZ -- nothing here asks

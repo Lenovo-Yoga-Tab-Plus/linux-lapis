@@ -704,6 +704,10 @@ qcomtee_object_invoke_ctx_invoke(struct qcomtee_object_invoke_ctx *oic,
 	else
 		*result = (int)res;
 
+	if (!ret && (res || (*res_type && *res_type != QCOMTEE_RESULT_INBOUND_REQ_NEEDED)))
+		pr_info("invoke raw: response_type=%#llx result=%#llx\n",
+			*res_type, res);
+
 	return ret;
 }
 
