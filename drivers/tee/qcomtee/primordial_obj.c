@@ -3,6 +3,8 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
 #include <linux/delay.h>
 #include "qcomtee.h"
 
@@ -52,8 +54,10 @@ qcomtee_primordial_obj_dispatch(struct qcomtee_object_invoke_ctx *oic,
 		/* Check message format matched QCOMTEE_OBJECT_OP_SLEEP op. */
 		if (qcomtee_args_len(args) != 1 ||
 		    args[0].type != QCOMTEE_ARG_TYPE_IB ||
-		    args[0].b.size < sizeof(u32))
-			return -EINVAL;
+		    args[0].b.size < sizeof(u32)) {
+			err = -EINVAL;
+			break;
+		}
 
 		msleep(*(u32 *)(args[0].b.addr));
 		/* No output object. */
@@ -65,8 +69,12 @@ qcomtee_primordial_obj_dispatch(struct qcomtee_object_invoke_ctx *oic,
 		    args[0].type != QCOMTEE_ARG_TYPE_OB ||
 		    args[1].type != QCOMTEE_ARG_TYPE_IO ||
 		    args[2].type != QCOMTEE_ARG_TYPE_OO ||
-		    args[0].b.size < sizeof(struct qcomtee_mapping_info))
-			return -EINVAL;
+		    args[0].b.size < sizeof(struct qcomtee_mapping_info)) {
+			pr_info("primordial MAP_REGION bad args len=%d\n",
+				qcomtee_args_len(args));
+			err = -EINVAL;
+			break;
+		}
 
 		map_info = args[0].b.addr;
 		mem_object = args[1].o;
@@ -74,6 +82,9 @@ qcomtee_primordial_obj_dispatch(struct qcomtee_object_invoke_ctx *oic,
 		qcomtee_mem_object_map(mem_object, &map_object,
 				       &map_info->paddr, &map_info->len,
 				       &map_info->perms);
+
+		pr_info("MAP_REGION paddr=%llx len=%llx perms=%x\n",
+			map_info->paddr, map_info->len, map_info->perms);
 
 		args[2].o = map_object;
 		/* One output object; pass it for cleanup to notify. */
@@ -83,9 +94,12 @@ qcomtee_primordial_obj_dispatch(struct qcomtee_object_invoke_ctx *oic,
 
 		break;
 	default:
+		pr_info("primordial CB op=%u args_len=%d (unimplemented)\n",
+			op, qcomtee_args_len(args));
 		err = -EINVAL;
 	}
 
+	pr_info("primordial CB op=%u -> %d\n", op, err);
 	return err;
 }
 
@@ -95,6 +109,10 @@ static void qcomtee_primordial_obj_notify(struct qcomtee_object_invoke_ctx *oic,
 					  int err)
 {
 	struct qcomtee_object *object = oic->data;
+
+	if (err)
+		pr_info("primordial notify err=%d (QTEE rejected CB response)\n",
+			err);
 
 	/* If err, QTEE did not obtain mapping object. Drop it. */
 	if (object && err)

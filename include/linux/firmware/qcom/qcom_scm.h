@@ -219,6 +219,7 @@ struct qcom_scm_qseecom_listener {
 #ifdef CONFIG_QCOM_QSEECOM
 
 int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
+int qcom_scm_qseecom_notify_apps_region(phys_addr_t phys, size_t size);
 int qcom_scm_qseecom_app_load(phys_addr_t img_phys, size_t mdt_len,
 			      size_t img_len, u32 *app_id);
 int qcom_scm_qseecom_app_shutdown(u32 app_id);
@@ -226,10 +227,18 @@ int qcom_scm_qseecom_listener_register(struct qcom_scm_qseecom_listener *listene
 int qcom_scm_qseecom_listener_unregister(struct qcom_scm_qseecom_listener *listener);
 int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
 			      void *rsp, size_t rsp_size);
+int qcom_scm_qseecom_dbg_call(u32 owner, u32 svc, u32 cmd, u32 arginfo,
+			      const u64 *args, u64 *result);
 
 #else /* CONFIG_QCOM_QSEECOM */
 
 static inline int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+{
+	return -EINVAL;
+}
+
+static inline int qcom_scm_qseecom_notify_apps_region(phys_addr_t phys,
+						      size_t size)
 {
 	return -EINVAL;
 }

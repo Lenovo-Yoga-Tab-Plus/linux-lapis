@@ -57,6 +57,12 @@ static int qcomtee_mem_object_dispatch(struct qcomtee_object_invoke_ctx *oic,
 				       struct qcomtee_object *object, u32 op,
 				       struct qcomtee_arg *args)
 {
+	/*
+	 * Map goes through the primordial object. Any direct invoke on the
+	 * mem object is unexpected for our phys-backed objects; log it.
+	 */
+	pr_info("memobj CB '%s' op=%u args_len=%d -> -EINVAL\n",
+		object->name ? object->name : "?", op, qcomtee_args_len(args));
 	return -EINVAL;
 }
 
@@ -64,9 +70,54 @@ static void qcomtee_mem_object_release(struct qcomtee_object *object)
 {
 	struct qcomtee_mem_object *mem_object = to_qcomtee_mem_object(object);
 
+	pr_info("memobj release '%s' paddr=%pap size=%zx\n",
+		object->name ? object->name : "?",
+		&mem_object->paddr, mem_object->size);
+
 	/* Matching get is in qcomtee_memobj_param_to_object(). */
-	tee_shm_put(mem_object->shm);
+	if (mem_object->shm)
+		tee_shm_put(mem_object->shm);
 	kfree(mem_object);
+}
+
+/**
+ * qcomtee_memobj_from_phys() - Wrap a contiguous phys range as a mem object.
+ * @object: object returned.
+ * @paddr: physical base (page-aligned).
+ * @size: size of the range (page-aligned).
+ *
+ * Used when the image is larger than the page allocator can give contiguously
+ * (e.g. goodixfp64 ~11 MiB) but a reserved SHM-bridged carveout is available.
+ *
+ * Return: 0 on success, <0 on failure.
+ */
+int qcomtee_memobj_from_phys(struct qcomtee_object **object, phys_addr_t paddr,
+			     size_t size)
+{
+	struct qcomtee_mem_object *mem_object;
+	int err;
+
+	if (!PAGE_ALIGNED(paddr) || !PAGE_ALIGNED(size) || !size)
+		return -EINVAL;
+
+	mem_object = kzalloc_obj(*mem_object);
+	if (!mem_object)
+		return -ENOMEM;
+
+	err = qcomtee_object_user_init(&mem_object->object,
+				       QCOMTEE_OBJECT_TYPE_CB,
+				       &qcomtee_mem_object_ops,
+				       "phys-%pap", &paddr);
+	if (err) {
+		kfree(mem_object);
+		return err;
+	}
+
+	mem_object->paddr = paddr;
+	mem_object->size = size;
+	mem_object->shm = NULL;
+	*object = &mem_object->object;
+	return 0;
 }
 
 static struct qcomtee_object_operations qcomtee_mem_object_ops = {
