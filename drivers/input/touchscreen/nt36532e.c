@@ -5,6 +5,8 @@
  * Standalone mainline-style port; no Oplus touchpanel framework dependency.
  */
 #include <linux/delay.h>
+#include <linux/err.h>
+#include <linux/errno.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
@@ -1224,9 +1226,43 @@ static int nt36532e_probe(struct spi_device *spi)
 	device_property_read_u32(&spi->dev, "touchscreen-y-mm", &ts->pen_y_mm);
 	ts->pen_support =
 		device_property_read_bool(&spi->dev, "novatek,pen-support");
-	if (device_property_read_string(&spi->dev, "firmware-name",
-					&ts->fw_name))
-		ts->fw_name = "novatek/DT-novatek-nt36532.bin";
+	{
+		const char *names[2];
+		int n, id = 1, ret_fw;
+		struct gpio_desc *disp_id;
+
+		n = device_property_string_array_count(&spi->dev,
+						       "firmware-name");
+		if (n <= 0) {
+			ts->fw_name = "novatek/DT-novatek-nt36532.bin";
+		} else if (n == 1) {
+			if (device_property_read_string(&spi->dev,
+							"firmware-name",
+							&ts->fw_name))
+				ts->fw_name = "novatek/DT-novatek-nt36532.bin";
+		} else {
+			ret_fw = device_property_read_string_array(&spi->dev,
+					"firmware-name", names, 2);
+			if (ret_fw < 0)
+				return ret_fw;
+			disp_id = gpiod_get_optional(&spi->dev, "id", GPIOD_IN);
+			if (IS_ERR(disp_id)) {
+				if (PTR_ERR(disp_id) == -EBUSY)
+					return -EPROBE_DEFER;
+				return PTR_ERR(disp_id);
+			}
+			if (disp_id) {
+				id = gpiod_get_value_cansleep(disp_id);
+				gpiod_put(disp_id);
+				if (id < 0)
+					return id;
+			}
+			/* Same DISP_ID_DET as the panel: high Tianma, low BOE. */
+			ts->fw_name = (id == 0) ? names[1] : names[0];
+			dev_info(&spi->dev, "firmware %s (DISP_ID_DET=%d)\n",
+				 ts->fw_name, id);
+		}
+	}
 	spi->mode = SPI_MODE_0;
 	spi->bits_per_word = 8;
 	ret = spi_setup(spi);

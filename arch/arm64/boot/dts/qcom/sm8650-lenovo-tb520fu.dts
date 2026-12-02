@@ -1265,24 +1265,26 @@
 	status = "okay";
 
 	/*
-	 * Active panel on HA25BC37 (/proc/cmdline):
-	 *   qcom,mdss_dsi_panel_lapis_tianma_nt36532_dsc_3k_video
-	 * Second-source panel (if needed on BOE units):
-	 *   "lenovo,tb520fu-boe-nt36532"
+	 * Dual-source NT36532. Stock DISP_ID_DET is TLMM GPIO 125:
+	 * high = Tianma, low = BOE. The panel driver picks the init
+	 * sequence from that pin. Force a SKU with
+	 * "lenovo,tb520fu-tianma-nt36532" or "lenovo,tb520fu-boe-nt36532".
 	 */
 	panel: panel@0 {
-		compatible = "lenovo,tb520fu-tianma-nt36532";
+		compatible = "lenovo,tb520fu-nt36532";
 		reg = <0>;
 
 		backlight = <&backlight>;
 
 		reset-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>;
+		id-gpios = <&tlmm 125 GPIO_ACTIVE_HIGH>;
 
 		vddio-supply = <&vreg_l12b_1p8>;
 		vdd-supply = <&vreg_l11b_1p2>;
 		vci-supply = <&vreg_l13b_3p0>;
 
-		pinctrl-0 = <&disp_reset_n_active>, <&mdp_vsync_active>;
+		pinctrl-0 = <&disp_reset_n_active>, <&mdp_vsync_active>,
+			    <&disp_id_detect>;
 		pinctrl-names = "default";
 
 		ports {
@@ -1832,7 +1834,9 @@
 		novatek,pen-support;
 		novatek,pen-max-pressure = <4095>;
 		novatek,pen-max-tilt = <60>;
-		firmware-name = "novatek/novatek_ts_tianma_fw.bin";
+		id-gpios = <&tlmm 125 GPIO_ACTIVE_HIGH>;
+		firmware-name = "novatek/novatek_ts_tianma_fw.bin",
+				"novatek/novatek_ts_boe_fw.bin";
 
 		touchscreen-size-x = <18400>;
 		touchscreen-size-y = <29440>;
@@ -2087,6 +2091,14 @@
 		function = "gpio";
 		drive-strength = <8>;
 		bias-disable;
+	};
+
+	disp_id_detect: disp-id-detect-state {
+		pins = "gpio125";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
 	};
 
 	mdp_vsync_active: mdp-vsync-active-state {

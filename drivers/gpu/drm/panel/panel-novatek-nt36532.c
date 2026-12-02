@@ -17,6 +17,8 @@
 #include <linux/delay.h>
 #include <linux/device-id/of.h>
 #include <linux/devm-helpers.h>
+#include <linux/err.h>
+#include <linux/errno.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -980,6 +982,8 @@ static const struct drm_dsc_config lapis_dsc_cfg = {
 	.pic_height = 1840,
 };
 
+static const struct panel_info *nt36532_lapis_from_id_gpio(struct device *dev);
+
 static int nt36532_probe(struct mipi_dsi_device *dsi)
 {
 	struct mipi_dsi_device_info dsi_info = {"nt36532-secondary", 0, NULL};
@@ -998,9 +1002,24 @@ static int nt36532_probe(struct mipi_dsi_device *dsi)
 		return PTR_ERR(ctx);
 
 	ctx->panel_info = of_device_get_match_data(dev);
-	panel_info = ctx->panel_info;
-	if (!panel_info)
+	if (!ctx->panel_info)
 		return -ENODEV;
+
+	/*
+	 * Stock lapis reads TLMM GPIO 125 (DISP_ID_DET): high is Tianma,
+	 * low is the BOE second source. Explicit tianma/boe compatibles
+	 * stay as a force-select.
+	 */
+	if (of_device_is_compatible(dev->of_node, "lenovo,tb520fu-nt36532")) {
+		const struct panel_info *selected;
+
+		selected = nt36532_lapis_from_id_gpio(dev);
+		if (IS_ERR(selected))
+			return PTR_ERR(selected);
+		ctx->panel_info = selected;
+	}
+
+	panel_info = ctx->panel_info;
 
 	ret = devm_regulator_bulk_get_const(&dsi->dev,
 					    panel_info->num_supplies,
@@ -1140,8 +1159,33 @@ static const struct panel_info lapis_boe_panel_info = {
 	.lock_cmd_page = true,
 };
 
+static const struct panel_info *nt36532_lapis_from_id_gpio(struct device *dev)
+{
+	struct gpio_desc *id;
+	int val;
+
+	id = gpiod_get_optional(dev, "id", GPIOD_IN);
+	if (!id)
+		return &lapis_tianma_panel_info;
+	if (IS_ERR(id)) {
+		if (PTR_ERR(id) == -EBUSY)
+			return ERR_PTR(-EPROBE_DEFER);
+		return ERR_CAST(id);
+	}
+
+	val = gpiod_get_value_cansleep(id);
+	gpiod_put(id);
+	if (val < 0)
+		return ERR_PTR(val);
+
+	dev_info(dev, "DISP_ID_DET=%d (%s NT36532)\n",
+		 val, val ? "Tianma" : "BOE");
+	return val ? &lapis_tianma_panel_info : &lapis_boe_panel_info;
+}
+
 static const struct of_device_id nt36532_of_match[] = {
 	{ .compatible = "csot,ppc100hb1-1", .data = &csot_panel_info },
+	{ .compatible = "lenovo,tb520fu-nt36532", .data = &lapis_tianma_panel_info },
 	{ .compatible = "lenovo,tb520fu-tianma-nt36532", .data = &lapis_tianma_panel_info },
 	{ .compatible = "lenovo,tb520fu-boe-nt36532", .data = &lapis_boe_panel_info },
 	{ /* sentinel */ }
