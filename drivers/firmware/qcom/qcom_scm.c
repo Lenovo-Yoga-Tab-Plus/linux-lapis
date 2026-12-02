@@ -2870,6 +2870,31 @@ static int qcom_scm_qseecom_tee_init(struct qcom_scm *scm)
 					tee_dev);
 }
 
+/*
+ * UEFI registers the RPMB listener and never drops it. qtee_supplicant
+ * then gets Object_ERROR_BUSY, Gatekeeper cannot read its credential,
+ * and enrolling a finger fails. The kernel's listener list does not
+ * contain this id, so the normal unregister path refuses it.
+ */
+#define QSEECOM_UEFI_RPMB_LISTENER_ID 0x2000
+
+static void qcom_scm_qseecom_drop_firmware_listener(struct qcom_scm *scm, u32 id)
+{
+	struct qcom_scm_desc desc = {};
+	struct qcom_scm_qseecom_resp res = {};
+	int ret;
+
+	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
+	desc.svc = QSEECOM_TZ_SVC_LISTENER;
+	desc.cmd = QSEECOM_TZ_CMD_LISTENER_DEREGISTER;
+	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
+	desc.args[0] = id;
+
+	ret = qcom_scm_qseecom_call(&desc, &res);
+	dev_info(scm->dev, "qseecom: drop firmware listener %u: ret=%d result=%#llx\n",
+		 id, ret, res.result);
+}
+
 static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 {
 	struct platform_device *qseecom_dev;
@@ -2892,6 +2917,8 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 		return 0;
 
 	dev_info(scm->dev, "qseecom: found qseecom with version 0x%x\n", version);
+
+	qcom_scm_qseecom_drop_firmware_listener(scm, QSEECOM_UEFI_RPMB_LISTENER_ID);
 
 	/*
 	 * QSEE older than TZ.BF.4.0 takes the address of an application image
