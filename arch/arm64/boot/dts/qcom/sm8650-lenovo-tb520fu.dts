@@ -242,6 +242,16 @@
 		#size-cells = <0>;
 		orientation-gpios = <&tlmm 29 GPIO_ACTIVE_HIGH>;
 
+		/*
+		 * SM8650 ADSP battmgr reports negative BATT_CURR_NOW while
+		 * charging and leaves BATT_POWER_NOW at zero; flip the exported
+		 * sign to match the Linux power_supply ABI (so UPower/GNOME
+		 * reports Charging instead of Discharging) and derive V*I power.
+		 */
+		oneplus,battery-current-inverted;
+		oneplus,report-full-at-100;
+		oneplus,power-now-from-vi;
+
 		connector@0 {
 			compatible = "usb-c-connector";
 			reg = <0>;
@@ -2210,7 +2220,7 @@
 };
 
 /*
- * Optical Goodix under the display. The secure app goodixfp64 owns the SPI
+ * Capacitive Goodix on the power button. The secure app goodixfp64 owns the SPI
  * bus; this node is only the supply, reset and finger interrupt.
  */
 / {
