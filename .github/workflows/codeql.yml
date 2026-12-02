@@ -1,0 +1,20 @@
+# Replaces GitHub's default CodeQL setup. That job runs
+# github/codeql-action/analyze@v4 against JavaScript/TypeScript because
+# these repos have Actions YAML, then fails: there is no JS/TS to scan.
+name: CodeQL
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  analyze:
+    if: false
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      actions: read
+      contents: read
+    steps:
+      - uses: github/codeql-action/init@v4
