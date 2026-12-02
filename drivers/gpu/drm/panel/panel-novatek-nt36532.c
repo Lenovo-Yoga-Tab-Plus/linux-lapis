@@ -82,15 +82,13 @@ struct panel_info {
 
 /*
  * Lenovo TB520FU (lapis) 2944x1840 Dual-DSI timing groups:
- * Downstream dtbo_37.dts defines 120/60/30 Hz with per-DSI hfp = 139,
- * while dsi_display.c (CONFIG_ARCH_LAPIS) overrides 144/90 Hz to combined
- * h_front_porch = 74 (per-DSI hfp = 37) so the compressed DSI bitclock stays
- * constant across all 5 refresh rates (144, 120, 90, 60, 30 Hz).
+ * Downstream dtbo_37.dts defines one 120 Hz timing (per-DSI hfp = 139) and a
+ * DFPS list. dsi_display.c (CONFIG_ARCH_LAPIS) then overrides 144/90 Hz to
+ * combined h_front_porch = 74 (per-DSI hfp = 37) without changing the DSI
+ * bit clock (dsi0 VCO stays ~1.13 GHz). A separate 144 Hz pixel clock forces
+ * a PHY relock and the panel stays black. Keep one clock for all 5 rates.
  */
-#define LAPIS_CLOCK_144_90_KHZ \
-	((1472 + 37 + 16 + 64) * 2 * (1840 + 26 + 2 + 182) * 144 / 1000)
-
-#define LAPIS_CLOCK_120_60_30_KHZ \
+#define LAPIS_CLOCK_KHZ \
 	((1472 + 139 + 16 + 64) * 2 * (1840 + 26 + 2 + 182) * 120 / 1000)
 
 static const struct regulator_bulk_data csot_supplies[] = {
@@ -360,11 +358,10 @@ static bool nt36532_mode_switch_is_seamless(
 		return false;
 
 	/*
-	 * Seamless VFP-only switching requires identical horizontal totals and
-	 * pixel clock (e.g. 144 <-> 90 Hz or 120 <-> 60 <-> 30 Hz on lapis).
+	 * Same DSI bit clock is enough for DFPS. Lapis 144/90 Hz also change
+	 * HFP (stock DSI_DFPS_IMMEDIATE_HFP); CSOT stays VFP-only.
 	 */
-	return old_mode->htotal == new_mode->htotal &&
-	       old_mode->clock == new_mode->clock;
+	return old_mode->clock == new_mode->clock;
 }
 
 static int nt36532_mode_switch(struct drm_panel *panel,
@@ -932,21 +929,22 @@ static const struct nt36532_panel_mode csot_modes[] = {
 };
 
 /*
- * 120 Hz is listed first as the default preferred desktop mode (seamless VFP
- * transitions across 120 <-> 60 <-> 30 Hz), with 144 Hz and 90 Hz selectable
- * in Wayland/KWin display settings.
+ * 120 Hz is listed first as the preferred desktop mode. 144/90 Hz keep the
+ * same pixel clock as 120 Hz (stock DFPS) and only change HFP/VFP plus the
+ * NT36532 0xb2/0xb3 rate page. DRM then reports ~128 Hz / ~80 Hz for those
+ * two modes; a true 144 Hz pixel clock blacks the panel.
  */
 static const struct nt36532_panel_mode lapis_modes[] = {
 	/* 120 Hz */
-	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_120_60_30_KHZ, 139, 26, 0x91, 0x40),
-	/* 144 Hz */
-	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_144_90_KHZ, 37, 26, 0x80, 0x00),
-	/* 90 Hz */
-	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_144_90_KHZ, 37, 1256, 0x80, 0x00),
+	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 139, 26, 0x91, 0x40),
+	/* 144 Hz panel mode (HFP DFPS, ~128 Hz DSI) */
+	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 37, 26, 0x80, 0x00),
+	/* 90 Hz panel mode (HFP+VFP DFPS, ~80 Hz DSI) */
+	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 37, 1256, 0x80, 0x00),
 	/* 60 Hz */
-	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_120_60_30_KHZ, 139, 2076, 0x91, 0x40),
+	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 139, 2076, 0x91, 0x40),
 	/* 30 Hz */
-	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_120_60_30_KHZ, 139, 6176, 0x91, 0x40),
+	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 139, 6176, 0x91, 0x40),
 };
 
 static const struct drm_dsc_config csot_dsc_cfg = {
