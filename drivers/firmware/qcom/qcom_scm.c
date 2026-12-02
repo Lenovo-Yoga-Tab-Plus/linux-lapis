@@ -2891,6 +2891,12 @@ static void qcom_scm_qseecom_drop_firmware_listener(struct qcom_scm *scm, u32 id
 	desc.args[0] = id;
 
 	ret = qcom_scm_qseecom_call(&desc, &res);
+	if (ret || res.result != QSEECOM_RESULT_SUCCESS) {
+		dev_warn(scm->dev,
+			 "qseecom: drop firmware listener %u failed: ret=%d result=%#llx\n",
+			 id, ret, res.result);
+		return;
+	}
 	dev_info(scm->dev, "qseecom: drop firmware listener %u: ret=%d result=%#llx\n",
 		 id, ret, res.result);
 }
