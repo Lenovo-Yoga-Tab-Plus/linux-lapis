@@ -30,7 +30,16 @@ properties:
   panel: true
 
   firmware-name:
+    minItems: 1
+    maxItems: 2
+    description:
+      Touch firmware blob, or Tianma then BOE when id-gpios is present.
+
+  id-gpios:
     maxItems: 1
+    description:
+      Same DISP_ID_DET pin as the panel. High loads firmware-name[0]
+      (Tianma), low loads firmware-name[1] (BOE).
 
   novatek,pen-support:
     type: boolean

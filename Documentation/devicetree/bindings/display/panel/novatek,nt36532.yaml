@@ -17,10 +17,15 @@ allOf:
 
 properties:
   compatible:
-    items:
+    oneOf:
+      - items:
+          - enum:
+              - csot,ppc100hb1-1
+          - const: novatek,nt36532
       - enum:
-          - csot,ppc100hb1-1
-      - const: novatek,nt36532
+          - lenovo,tb520fu-nt36532
+          - lenovo,tb520fu-tianma-nt36532
+          - lenovo,tb520fu-boe-nt36532
 
   reg:
     maxItems: 1
@@ -28,6 +33,12 @@ properties:
   reset-gpios:
     maxItems: 1
     description: phandle of gpio for reset line - This should be 8mA
+
+  id-gpios:
+    maxItems: 1
+    description:
+      Display ID pin. On Lenovo TB520FU (lapis) this is DISP_ID_DET
+      (TLMM GPIO 125). High selects the Tianma NT36532, low selects BOE.
 
   vddio-supply:
     description: regulator that supplies the I/O voltage
