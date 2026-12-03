@@ -233,6 +233,15 @@ bool drm_bridge_is_panel(const struct drm_bridge *bridge)
 }
 EXPORT_SYMBOL(drm_bridge_is_panel);
 
+struct drm_panel *drm_panel_bridge_get_panel(struct drm_bridge *bridge)
+{
+	if (!bridge || !drm_bridge_is_panel(bridge))
+		return NULL;
+
+	return drm_bridge_to_panel_bridge(bridge)->panel;
+}
+EXPORT_SYMBOL(drm_panel_bridge_get_panel);
+
 bool drm_panel_bridge_mode_switch_is_seamless(
 		struct drm_bridge *bridge,
 		const struct drm_display_mode *old_mode,
