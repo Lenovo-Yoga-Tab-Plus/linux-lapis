@@ -24,18 +24,22 @@
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 
 #include <video/mipi_display.h>
 
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
+#include <drm/drm_atomic.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
+#include <drm/drm_modeset_lock.h>
 #include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
+#include <drm/panel-novatek-nt36532.h>
 
 struct nt36532 {
 	struct drm_panel panel;
@@ -44,6 +48,8 @@ struct nt36532 {
 	struct backlight_device *backlight;
 	struct work_struct backlight_work;
 	bool backlight_pending;
+	struct delayed_work pen_work;
+	bool pen_present;
 	struct mipi_dsi_device *dsi[2];
 	const struct panel_info *panel_info;
 	struct drm_dsc_config dsc;
@@ -364,22 +370,41 @@ static bool nt36532_mode_switch_is_seamless(
 	return old_mode->clock == new_mode->clock;
 }
 
-static int nt36532_mode_switch(struct drm_panel *panel,
-			       const struct drm_display_mode *old_mode,
-			       const struct drm_display_mode *new_mode)
+static bool nt36532_mode_allows_pen(const struct nt36532_panel_mode *mode)
 {
-	struct nt36532 *ctx = to_nt36532(panel);
+	/* 0x91 is the 120/60/30 Hz page. 144/90 Hz use 0x80 or 0x00 and
+	 * the controller then never starts pen scanning.
+	 */
+	return mode->refresh_b2 == 0x91;
+}
+
+static int nt36532_pen_rate_index(struct nt36532 *ctx)
+{
+	const struct panel_info *info = ctx->panel_info;
+	int best = -1;
+	unsigned int best_hz = 0;
+	unsigned int i;
+
+	for (i = 0; i < info->num_modes; i++) {
+		unsigned int hz;
+
+		if (!nt36532_mode_allows_pen(&info->modes[i]))
+			continue;
+		hz = drm_mode_vrefresh(&info->modes[i].mode);
+		if (hz >= best_hz) {
+			best = i;
+			best_hz = hz;
+		}
+	}
+
+	return best;
+}
+
+static int nt36532_write_refresh(struct nt36532 *ctx, int index)
+{
 	struct mipi_dsi_device *dsi = to_primary_dsi(ctx);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
-	const struct nt36532_panel_mode *mode;
-	int old_index, new_index;
-
-	old_index = nt36532_find_mode(ctx, old_mode);
-	new_index = nt36532_find_mode(ctx, new_mode);
-	if (old_index < 0 || new_index < 0 || old_index == new_index)
-		return -EINVAL;
-
-	mode = &ctx->panel_info->modes[new_index];
+	const struct nt36532_panel_mode *mode = &ctx->panel_info->modes[index];
 
 	if (ctx->panel_info->lock_cmd_page) {
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
@@ -401,6 +426,119 @@ static int nt36532_mode_switch(struct drm_panel *panel,
 	return dsi_ctx.accum_err;
 }
 
+static bool nt36532_hw_needs_update(struct nt36532 *ctx, struct drm_crtc *crtc)
+{
+	bool present = READ_ONCE(ctx->pen_present);
+	int user_index = nt36532_find_mode(ctx, &crtc->state->mode);
+	int hw_index = nt36532_find_mode(ctx, &crtc->state->adjusted_mode);
+	int pen_index = nt36532_pen_rate_index(ctx);
+
+	if (user_index < 0 || hw_index < 0 || pen_index < 0)
+		return false;
+
+	if (present &&
+	    !nt36532_mode_allows_pen(&ctx->panel_info->modes[user_index]))
+		return hw_index != pen_index;
+
+	if (!present)
+		return hw_index != user_index;
+
+	return false;
+}
+
+static int nt36532_kick_modeset(struct nt36532 *ctx)
+{
+	struct drm_device *dev;
+	struct drm_modeset_acquire_ctx acquire;
+	struct drm_atomic_commit *state;
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *crtc_state;
+	bool present;
+	int ret = 0;
+
+	if (!ctx->connector)
+		return 0;
+
+	dev = ctx->connector->dev;
+	present = READ_ONCE(ctx->pen_present);
+	drm_modeset_acquire_init(&acquire, 0);
+
+	state = drm_atomic_commit_alloc(dev);
+	if (!state) {
+		ret = -ENOMEM;
+		goto out_drop;
+	}
+
+retry:
+	state->acquire_ctx = &acquire;
+
+	ret = drm_modeset_lock(&dev->mode_config.connection_mutex, &acquire);
+	if (ret)
+		goto out;
+
+	crtc = ctx->connector->state ? ctx->connector->state->crtc : NULL;
+	if (!crtc)
+		goto out;
+
+	crtc_state = drm_atomic_get_crtc_state(state, crtc);
+	if (IS_ERR(crtc_state)) {
+		ret = PTR_ERR(crtc_state);
+		goto out;
+	}
+
+	if (!crtc_state->active || !nt36532_hw_needs_update(ctx, crtc))
+		goto out;
+
+	crtc_state->mode_changed = true;
+	ret = drm_atomic_commit(state);
+	if (!ret)
+		dev_info(&ctx->dsi[0]->dev, "pen %s, link timing %s\n",
+			 present ? "near" : "away",
+			 present ? "120 Hz" : "restored");
+
+out:
+	if (ret == -EDEADLK) {
+		drm_atomic_commit_clear(state);
+		ret = drm_modeset_backoff(&acquire);
+		if (!ret)
+			goto retry;
+	}
+
+	drm_atomic_commit_put(state);
+
+out_drop:
+	drm_modeset_drop_locks(&acquire);
+	drm_modeset_acquire_fini(&acquire);
+	return ret;
+}
+
+static void nt36532_pen_work(struct work_struct *work)
+{
+	struct nt36532 *ctx = container_of(work, struct nt36532, pen_work.work);
+	int ret;
+
+	ret = nt36532_kick_modeset(ctx);
+	if (ret)
+		dev_err(&ctx->dsi[0]->dev, "pen timing update failed: %d\n", ret);
+}
+
+static int nt36532_mode_switch(struct drm_panel *panel,
+			       const struct drm_display_mode *old_mode,
+			       const struct drm_display_mode *new_mode)
+{
+	struct nt36532 *ctx = to_nt36532(panel);
+	int old_index, new_index;
+
+	old_index = nt36532_find_mode(ctx, old_mode);
+	new_index = nt36532_find_mode(ctx, new_mode);
+	if (old_index < 0 || new_index < 0)
+		return -EINVAL;
+	if (old_index == new_index)
+		return 0;
+
+	return nt36532_write_refresh(ctx, new_index);
+}
+
 static const struct drm_panel_funcs nt36532_panel_funcs = {
 	.prepare = nt36532_prepare,
 	.enable = nt36532_enable,
@@ -410,6 +548,55 @@ static const struct drm_panel_funcs nt36532_panel_funcs = {
 	.mode_switch_is_seamless = nt36532_mode_switch_is_seamless,
 	.mode_switch = nt36532_mode_switch,
 };
+
+const struct drm_display_mode *
+nt36532_pen_link_mode(struct drm_panel *panel,
+		      const struct drm_display_mode *requested)
+{
+	struct nt36532 *ctx;
+	const struct drm_display_mode *pen_mode;
+	int requested_index, pen_index;
+
+	if (!panel || panel->funcs != &nt36532_panel_funcs || !requested)
+		return NULL;
+	if (!READ_ONCE(to_nt36532(panel)->pen_present))
+		return NULL;
+
+	ctx = to_nt36532(panel);
+	requested_index = nt36532_find_mode(ctx, requested);
+	if (requested_index < 0 ||
+	    nt36532_mode_allows_pen(&ctx->panel_info->modes[requested_index]))
+		return NULL;
+
+	pen_index = nt36532_pen_rate_index(ctx);
+	if (pen_index < 0)
+		return NULL;
+
+	pen_mode = &ctx->panel_info->modes[pen_index].mode;
+	/* A different pixel clock relocks the PHY and blanks this panel. */
+	if (pen_mode->clock != requested->clock)
+		return NULL;
+
+	return pen_mode;
+}
+EXPORT_SYMBOL_GPL(nt36532_pen_link_mode);
+
+void nt36532_pen_set_present(struct drm_panel *panel, bool present)
+{
+	struct nt36532 *ctx;
+
+	if (!panel || panel->funcs != &nt36532_panel_funcs)
+		return;
+
+	ctx = to_nt36532(panel);
+	WRITE_ONCE(ctx->pen_present, present);
+	/* Leave is delayed so a short gap between detect and enter does not
+	 * bounce the link back to 144 Hz.
+	 */
+	mod_delayed_work(system_wq, &ctx->pen_work,
+			 present ? 0 : msecs_to_jiffies(400));
+}
+EXPORT_SYMBOL_GPL(nt36532_pen_set_present);
 
 static int csot_init_sequence(struct nt36532 *ctx)
 {
@@ -1073,6 +1260,10 @@ static int nt36532_probe(struct mipi_dsi_device *dsi)
 
 	ret = devm_work_autocancel(dev, &ctx->backlight_work,
 				  nt36532_backlight_work);
+	if (ret)
+		return ret;
+
+	ret = devm_delayed_work_autocancel(dev, &ctx->pen_work, nt36532_pen_work);
 	if (ret)
 		return ret;
 

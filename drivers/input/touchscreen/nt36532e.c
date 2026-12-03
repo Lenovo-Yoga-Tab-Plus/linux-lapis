@@ -21,6 +21,7 @@
 #include <linux/spi/spi.h>
 #include <linux/workqueue.h>
 #include <drm/drm_panel.h>
+#include <drm/panel-novatek-nt36532.h>
 
 #define NVT_MAX_TOUCHES 10
 #define NVT_POINT_DATA_LEN 120
@@ -73,6 +74,8 @@ struct nt36532e {
 	struct mutex lock;
 	struct drm_panel_follower panel_follower;
 	struct work_struct resume_work;
+	struct work_struct pen_rate_work;
+	bool pen_wants_rate;
 	const struct firmware *fw;
 	bool panel_ready, suspended, detected;
 	u64 starts, start_failures, stops;
@@ -740,15 +743,32 @@ static void nvt_report_touch(struct nt36532e *ts, const u8 *d)
 	input_sync(ts->input);
 }
 
+static void nvt_pen_rate_work(struct work_struct *work)
+{
+	struct nt36532e *ts = container_of(work, struct nt36532e, pen_rate_work);
+	struct drm_panel *panel;
+	bool present;
+
+	mutex_lock(&ts->lock);
+	present = ts->pen_wants_rate;
+	panel = ts->panel_follower.panel;
+	mutex_unlock(&ts->lock);
+
+	if (panel)
+		nt36532_pen_set_present(panel, present);
+}
+
 /*
  * The firmware announces a nearby stylus (DETECT) and later confirms that pen
- * scanning runs (ENTER). The panel only scans for the pen at 120, 60 and
- * 30 Hz, so on DETECT the vendor display stack drops to one of those rates.
- * Userspace gets the same hint here as a uevent.
+ * scanning runs (ENTER). The panel only scans the pen at 120, 60 and 30 Hz.
+ * Ask the panel to use that timing while the pen is near. Userspace keeps its
+ * selected mode, including 144 Hz, and the link returns to it after the pen
+ * leaves. Userspace still gets the detect uevent.
  */
 static bool nvt_stylus_state(struct nt36532e *ts, const u8 *d)
 {
 	char *envp[] = { "NT36532E_PEN=detect", NULL };
+	bool wants;
 
 	if ((d[1] >> 3) != NVT_DATA_PROTOCOL || d[2] != NVT_FUNCPAGE_STYLUS)
 		return false;
@@ -765,6 +785,14 @@ static bool nvt_stylus_state(struct nt36532e *ts, const u8 *d)
 		ts->stylus_leaves++;
 		ts->fw_pen_state = 0;
 		break;
+	default:
+		return true;
+	}
+
+	wants = d[3] != NVT_STYLUS_LEAVE;
+	if (wants != ts->pen_wants_rate) {
+		ts->pen_wants_rate = wants;
+		schedule_work(&ts->pen_rate_work);
 	}
 	return true;
 }
@@ -1172,6 +1200,7 @@ static void nvt_quiesce(void *data)
 	nvt_stop_events(ts);
 	mutex_unlock(&ts->lock);
 	cancel_work_sync(&ts->resume_work);
+	cancel_work_sync(&ts->pen_rate_work);
 }
 
 static void nvt_release_firmware(void *data)
@@ -1192,6 +1221,7 @@ static int nt36532e_probe(struct spi_device *spi)
 	ts->pen_vibrator = -1;
 	mutex_init(&ts->lock);
 	INIT_WORK(&ts->resume_work, nvt_resume_work);
+	INIT_WORK(&ts->pen_rate_work, nvt_pen_rate_work);
 	spi_set_drvdata(spi, ts);
 	ts->xfer_size = NVT_XFER_LEN + 2;
 	ts->tx = devm_kmalloc(&spi->dev, ts->xfer_size, GFP_KERNEL);

@@ -8,6 +8,8 @@
 #include "msm_kms.h"
 #include "dsi.h"
 
+#include <drm/panel-novatek-nt36532.h>
+
 #define DSI_CLOCK_MASTER	DSI_0
 #define DSI_CLOCK_SLAVE		DSI_1
 
@@ -570,7 +572,39 @@ static int dsi_mgr_bridge_atomic_check(struct drm_bridge *bridge,
 				       struct drm_crtc_state *crtc_state,
 				       struct drm_connector_state *conn_state)
 {
+	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(dsi_mgr_bridge_get_id(bridge));
+	const struct drm_display_mode *pen_mode = NULL;
 	const struct drm_display_mode *fixed_mode;
+	struct drm_crtc_state *old_crtc_state;
+
+	/*
+	 * The panel digitizer scans the pen at 120/60/30 Hz only. Keep the
+	 * mode userspace selected and program the 120 Hz porch set on the
+	 * link while the pen is near. The pixel clock stays the same, so
+	 * this is the seamless DFPS path rather than a PHY relock.
+	 */
+	if (msm_dsi && msm_dsi->next_bridge) {
+		struct drm_panel *panel;
+
+		panel = drm_panel_bridge_get_panel(msm_dsi->next_bridge);
+		pen_mode = nt36532_pen_link_mode(panel, &crtc_state->mode);
+	}
+	if (pen_mode) {
+		old_crtc_state = drm_atomic_get_old_crtc_state(crtc_state->state,
+							       crtc_state->crtc);
+		drm_mode_copy(&crtc_state->adjusted_mode, pen_mode);
+		drm_mode_set_crtcinfo(&crtc_state->adjusted_mode,
+				      CRTC_INTERLACE_HALVE_V);
+		if (old_crtc_state && old_crtc_state->active &&
+		    crtc_state->active &&
+		    old_crtc_state->enable == crtc_state->enable &&
+		    !crtc_state->connectors_changed &&
+		    !crtc_state->active_changed &&
+		    drm_mode_match(&old_crtc_state->adjusted_mode, pen_mode,
+				   DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK))
+			crtc_state->mode_changed = false;
+		return 0;
+	}
 
 	fixed_mode = dsi_mgr_bridge_fixed_mode(bridge, &crtc_state->mode);
 	if (IS_ERR(fixed_mode))

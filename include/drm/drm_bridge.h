@@ -1475,6 +1475,7 @@ void drm_bridge_hpd_notify(struct drm_bridge *bridge,
 
 #ifdef CONFIG_DRM_PANEL_BRIDGE
 bool drm_bridge_is_panel(const struct drm_bridge *bridge);
+struct drm_panel *drm_panel_bridge_get_panel(struct drm_bridge *bridge);
 struct drm_bridge *drm_panel_bridge_add(struct drm_panel *panel);
 struct drm_bridge *drm_panel_bridge_add_typed(struct drm_panel *panel,
 					      u32 connector_type);
@@ -1501,6 +1502,11 @@ int drm_panel_bridge_mode_switch(
 static inline bool drm_bridge_is_panel(const struct drm_bridge *bridge)
 {
 	return false;
+}
+
+static inline struct drm_panel *drm_panel_bridge_get_panel(struct drm_bridge *bridge)
+{
+	return NULL;
 }
 
 static inline int drm_panel_bridge_set_orientation(struct drm_connector *connector,
