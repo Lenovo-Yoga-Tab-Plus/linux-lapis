@@ -2,11 +2,11 @@
 /*
  * SmartSens SC202CS 2 MP macro sensor — minimal binder for TB520FU.
  *
- * Wiring (CamX dump): CCI0 master 1, 7-bit 0x36, MCLK1 (GPIO101),
- * reset GPIO15, CSIPHY1, WL2868C rails. Full mode tables are not
- * decoded yet, so this driver only powers the sensor, verifies the
- * chip ID, and registers the V4L2 subdev. Streaming returns
- * -EOPNOTSUPP until CamX tables are ported (same path GC13A0 took).
+ * Wiring (CamX dump plus a live probe): CCI0 master 1, 7-bit 0x36,
+ * chip id 0xeb52, MCLK1 (GPIO101), reset GPIO15, CSIPHY1. Rails are
+ * WL2868C LDO7 1.8 V, LDO2 1.2 V and LDO6 2.8 V. One MIPI lane,
+ * 1600x1200 RAW10. The CamX common table is the published 24 MHz-MCLK
+ * setting; this board's MCLK is 19.2 MHz, so the link clock is 288 MHz.
  */
 
 #include <linux/clk.h>
@@ -14,20 +14,42 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
+#include <media/v4l2-fwnode.h>
 #include <media/v4l2-subdev.h>
 
-#define SC202CS_REG_CHIP_ID	CCI_REG16(0x3107)
-#define SC202CS_CHIP_ID		0xcb64
+#include "sc202cs_mode_tables.inc"
 
+#define SC202CS_REG_CHIP_ID	CCI_REG16(0x3107)
+#define SC202CS_CHIP_ID		0xeb52
+#define SC202CS_WIDTH		1600
+#define SC202CS_HEIGHT		1200
+#define SC202CS_MBUS_CODE	MEDIA_BUS_FMT_SGRBG10_1X10
+/* Line and frame length from the CamX table, registers 0x320c and 0x320e. */
+#define SC202CS_HTS		0x0778
+#define SC202CS_VTS		0x04da
+#define SC202CS_LINK_FREQ	288000000ULL
+/* One RAW10 lane. The link frequency is the per-lane symbol rate. */
+#define SC202CS_PIXEL_RATE	(SC202CS_LINK_FREQ * 2 / 10)
+#define SC202CS_EXPOSURE_MIN	1
+#define SC202CS_EXPOSURE_MARGIN	4
+#define SC202CS_EXPOSURE_MAX	(SC202CS_VTS - SC202CS_EXPOSURE_MARGIN)
+/*
+ * Table bytes 0x3e00=0x00, 0x3e01=0x4d, 0x3e02=0x40. SmartSens stores the
+ * exposure in half-line units, so this is 618 lines.
+ */
+#define SC202CS_EXPOSURE_DEFAULT 618
+
+/* DOVDD, then DVDD, then AVDD. The bulk helper enables them in this order. */
 static const char *const sc202cs_supply_name[] = {
-	"avdd",
-	"dvdd",
 	"dovdd",
+	"dvdd",
+	"avdd",
 };
 
 struct sc202cs {
@@ -39,6 +61,9 @@ struct sc202cs {
 	struct gpio_desc *reset_gpio;
 	struct regmap *regmap;
 	struct v4l2_ctrl_handler ctrls;
+	struct v4l2_ctrl *exposure;
+	struct mutex mutex;
+	bool streaming;
 };
 
 static inline struct sc202cs *to_sc202cs(struct v4l2_subdev *sd)
@@ -62,7 +87,7 @@ static int sc202cs_power_on(struct device *dev)
 	}
 	fsleep(2000);
 	gpiod_set_value_cansleep(sc->reset_gpio, 0);
-	fsleep(2000);
+	fsleep(10000);
 	return 0;
 }
 
@@ -77,23 +102,230 @@ static int sc202cs_power_off(struct device *dev)
 	return 0;
 }
 
+static void sc202cs_fill_format(struct v4l2_mbus_framefmt *format)
+{
+	format->width = SC202CS_WIDTH;
+	format->height = SC202CS_HEIGHT;
+	format->code = SC202CS_MBUS_CODE;
+	format->field = V4L2_FIELD_NONE;
+	format->colorspace = V4L2_COLORSPACE_RAW;
+}
+
+static int sc202cs_get_selection(struct v4l2_subdev *sd,
+				 struct v4l2_subdev_state *state,
+				 struct v4l2_subdev_selection *sel)
+{
+	switch (sel->target) {
+	case V4L2_SEL_TGT_CROP:
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+	case V4L2_SEL_TGT_NATIVE_SIZE:
+		sel->r.top = 0;
+		sel->r.left = 0;
+		sel->r.width = SC202CS_WIDTH;
+		sel->r.height = SC202CS_HEIGHT;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int sc202cs_write_exposure(struct sc202cs *sc, unsigned int exposure)
+{
+	/* Same half-line packing as the other SmartSens sensors in this tree. */
+	unsigned int value = exposure << 1;
+	const struct cci_reg_sequence regs[] = {
+		{ CCI_REG8(0x3e00), (value >> 12) & 0x0f },
+		{ CCI_REG8(0x3e01), (value >> 4) & 0xff },
+		{ CCI_REG8(0x3e02), (value & 0x0f) << 4 },
+	};
+
+	return cci_multi_reg_write(sc->regmap, regs, ARRAY_SIZE(regs), NULL);
+}
+
+static int sc202cs_set_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct sc202cs *sc = container_of(ctrl->handler, struct sc202cs, ctrls);
+	int ret;
+
+	/* The cached value is written once streaming has powered the sensor. */
+	if (!pm_runtime_get_if_active(sc->dev))
+		return 0;
+
+	switch (ctrl->id) {
+	case V4L2_CID_EXPOSURE:
+		ret = sc202cs_write_exposure(sc, ctrl->val);
+		break;
+	case V4L2_CID_ANALOGUE_GAIN:
+		/* No gain map for this sensor; accepting the set keeps exposure updates. */
+		ret = 0;
+		break;
+	default:
+		ret = 0;
+		break;
+	}
+
+	pm_runtime_put(sc->dev);
+	return ret;
+}
+
+static const struct v4l2_ctrl_ops sc202cs_ctrl_ops = {
+	.s_ctrl = sc202cs_set_ctrl,
+};
+
+static int sc202cs_init_controls(struct sc202cs *sc)
+{
+	struct v4l2_fwnode_device_properties props;
+	struct v4l2_ctrl *pixel_rate;
+	struct v4l2_ctrl *hblank;
+	struct v4l2_ctrl *vblank;
+	int ret;
+
+	ret = v4l2_ctrl_handler_init(&sc->ctrls, 8);
+	if (ret)
+		return ret;
+
+	sc->ctrls.lock = &sc->mutex;
+	pixel_rate = v4l2_ctrl_new_std(&sc->ctrls, NULL, V4L2_CID_PIXEL_RATE,
+				       SC202CS_PIXEL_RATE, SC202CS_PIXEL_RATE, 1,
+				       SC202CS_PIXEL_RATE);
+	hblank = v4l2_ctrl_new_std(&sc->ctrls, NULL, V4L2_CID_HBLANK,
+				   SC202CS_HTS - SC202CS_WIDTH,
+				   SC202CS_HTS - SC202CS_WIDTH, 1,
+				   SC202CS_HTS - SC202CS_WIDTH);
+	vblank = v4l2_ctrl_new_std(&sc->ctrls, NULL, V4L2_CID_VBLANK,
+				   SC202CS_VTS - SC202CS_HEIGHT,
+				   SC202CS_VTS - SC202CS_HEIGHT, 1,
+				   SC202CS_VTS - SC202CS_HEIGHT);
+	sc->exposure = v4l2_ctrl_new_std(&sc->ctrls, &sc202cs_ctrl_ops,
+					 V4L2_CID_EXPOSURE, SC202CS_EXPOSURE_MIN,
+					 SC202CS_EXPOSURE_MAX, 1,
+					 SC202CS_EXPOSURE_DEFAULT);
+	/*
+	 * The CamX table writes 0x3e09 once and this tree has no gain map for
+	 * the SC202CS, so analogue gain stays at that programmed value.
+	 */
+	v4l2_ctrl_new_std(&sc->ctrls, &sc202cs_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
+			  1024, 1024, 1, 1024);
+	ret = v4l2_fwnode_device_parse(sc->dev, &props);
+	if (ret)
+		goto free_ctrls;
+	ret = v4l2_ctrl_new_fwnode_properties(&sc->ctrls, &sc202cs_ctrl_ops,
+					      &props);
+	if (ret)
+		goto free_ctrls;
+	if (sc->ctrls.error) {
+		ret = sc->ctrls.error;
+		goto free_ctrls;
+	}
+
+	pixel_rate->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	vblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	return 0;
+
+free_ctrls:
+	v4l2_ctrl_handler_free(&sc->ctrls);
+	return ret;
+}
+
+static int sc202cs_enum_mbus_code(struct v4l2_subdev *sd,
+				  struct v4l2_subdev_state *state,
+				  struct v4l2_subdev_mbus_code_enum *code)
+{
+	if (code->index)
+		return -EINVAL;
+
+	code->code = SC202CS_MBUS_CODE;
+	return 0;
+}
+
+static int sc202cs_enum_frame_size(struct v4l2_subdev *sd,
+				   struct v4l2_subdev_state *state,
+				   struct v4l2_subdev_frame_size_enum *fse)
+{
+	if (fse->index || fse->code != SC202CS_MBUS_CODE)
+		return -EINVAL;
+
+	fse->min_width = SC202CS_WIDTH;
+	fse->max_width = SC202CS_WIDTH;
+	fse->min_height = SC202CS_HEIGHT;
+	fse->max_height = SC202CS_HEIGHT;
+	return 0;
+}
+
 static int sc202cs_set_format(struct v4l2_subdev *sd,
 			      struct v4l2_subdev_state *state,
 			      struct v4l2_subdev_format *fmt)
 {
-	/* Tables not ported yet; report the native size, refuse to stream. */
-	fmt->format.width = 1920;
-	fmt->format.height = 1080;
-	fmt->format.code = MEDIA_BUS_FMT_SGRBG10_1X10;
-	fmt->format.field = V4L2_FIELD_NONE;
+	struct v4l2_mbus_framefmt *format;
+
+	format = v4l2_subdev_state_get_format(state, fmt->pad);
+	sc202cs_fill_format(format);
+	fmt->format = *format;
+	return 0;
+}
+
+static int sc202cs_init_state(struct v4l2_subdev *sd,
+			      struct v4l2_subdev_state *state)
+{
+	struct v4l2_mbus_framefmt *format;
+
+	format = v4l2_subdev_state_get_format(state, 0);
+	sc202cs_fill_format(format);
 	return 0;
 }
 
 static int sc202cs_set_stream(struct v4l2_subdev *sd, int enable)
 {
-	if (enable)
-		return -EOPNOTSUPP;
+	struct sc202cs *sc = to_sc202cs(sd);
+	int ret;
+
+	if (!enable) {
+		if (!sc->streaming)
+			return 0;
+		cci_write(sc->regmap, CCI_REG8(0x0100), 0x00, NULL);
+		fsleep(10000);
+		sc->streaming = false;
+		pm_runtime_put(sc->dev);
+		return 0;
+	}
+
+	if (sc->streaming)
+		return 0;
+
+	ret = pm_runtime_resume_and_get(sc->dev);
+	if (ret)
+		return ret;
+
+	ret = cci_write(sc->regmap, sc202cs_mode_common[0].reg,
+			sc202cs_mode_common[0].val, NULL);
+	if (ret)
+		goto err;
+	/* Soft reset (0x0103) needs about 1 ms before the rest of the table. */
+	fsleep(1024);
+
+	ret = cci_multi_reg_write(sc->regmap, sc202cs_mode_common + 1,
+				  ARRAY_SIZE(sc202cs_mode_common) - 1, NULL);
+	if (ret)
+		goto err;
+
+	ret = cci_multi_reg_write(sc->regmap, sc202cs_stream_on,
+				  ARRAY_SIZE(sc202cs_stream_on), NULL);
+	if (ret)
+		goto err;
+
+	/* The mode table programs the default; keep a later exposure request. */
+	ret = sc202cs_write_exposure(sc, sc->exposure->val);
+	if (ret)
+		goto err;
+
+	sc->streaming = true;
 	return 0;
+
+err:
+	pm_runtime_put(sc->dev);
+	return ret;
 }
 
 static const struct v4l2_subdev_video_ops sc202cs_video_ops = {
@@ -101,13 +333,20 @@ static const struct v4l2_subdev_video_ops sc202cs_video_ops = {
 };
 
 static const struct v4l2_subdev_pad_ops sc202cs_pad_ops = {
+	.enum_mbus_code = sc202cs_enum_mbus_code,
+	.enum_frame_size = sc202cs_enum_frame_size,
 	.get_fmt = v4l2_subdev_get_fmt,
 	.set_fmt = sc202cs_set_format,
+	.get_selection = sc202cs_get_selection,
 };
 
 static const struct v4l2_subdev_ops sc202cs_subdev_ops = {
 	.video = &sc202cs_video_ops,
 	.pad = &sc202cs_pad_ops,
+};
+
+static const struct v4l2_subdev_internal_ops sc202cs_internal_ops = {
+	.init_state = sc202cs_init_state,
 };
 
 static int sc202cs_probe(struct i2c_client *client)
@@ -143,15 +382,27 @@ static int sc202cs_probe(struct i2c_client *client)
 
 	v4l2_i2c_subdev_init(&sc->sd, client, &sc202cs_subdev_ops);
 	sc->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+	sc->sd.internal_ops = &sc202cs_internal_ops;
+	mutex_init(&sc->mutex);
+	ret = sc202cs_init_controls(sc);
+	if (ret) {
+		mutex_destroy(&sc->mutex);
+		return ret;
+	}
+	sc->sd.ctrl_handler = &sc->ctrls;
+	sc->sd.state_lock = &sc->mutex;
 	sc->pad.flags = MEDIA_PAD_FL_SOURCE;
 	sc->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
 	ret = media_entity_pads_init(&sc->sd.entity, 1, &sc->pad);
 	if (ret)
-		return ret;
+		goto err_ctrls;
+	ret = v4l2_subdev_init_finalize(&sc->sd);
+	if (ret)
+		goto err_entity;
 
 	ret = sc202cs_power_on(dev);
 	if (ret)
-		goto err_entity;
+		goto err_subdev;
 	ret = cci_read(sc->regmap, SC202CS_REG_CHIP_ID, &val, NULL);
 	if (ret)
 		goto err_power;
@@ -160,7 +411,7 @@ static int sc202cs_probe(struct i2c_client *client)
 		ret = -ENXIO;
 		goto err_power;
 	}
-	dev_info(dev, "SmartSens SC202CS detected (0x%llx), streaming TODO\n", val);
+	dev_info(dev, "SmartSens SC202CS detected (0x%llx)\n", val);
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
@@ -174,17 +425,26 @@ err_rpm:
 	pm_runtime_disable(dev);
 err_power:
 	sc202cs_power_off(dev);
+err_subdev:
+	v4l2_subdev_cleanup(&sc->sd);
 err_entity:
 	media_entity_cleanup(&sc->sd.entity);
+err_ctrls:
+	v4l2_ctrl_handler_free(&sc->ctrls);
+	mutex_destroy(&sc->mutex);
 	return ret;
 }
 
 static void sc202cs_remove(struct i2c_client *client)
 {
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+	struct sc202cs *sc = to_sc202cs(sd);
 
 	v4l2_async_unregister_subdev(sd);
+	v4l2_subdev_cleanup(sd);
 	media_entity_cleanup(&sd->entity);
+	v4l2_ctrl_handler_free(&sc->ctrls);
+	mutex_destroy(&sc->mutex);
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev))
 		sc202cs_power_off(&client->dev);
@@ -211,5 +471,5 @@ static struct i2c_driver sc202cs_i2c_driver = {
 };
 module_i2c_driver(sc202cs_i2c_driver);
 
-MODULE_DESCRIPTION("SmartSens SC202CS macro sensor binder (streaming TODO)");
+MODULE_DESCRIPTION("SmartSens SC202CS 2 MP macro sensor");
 MODULE_LICENSE("GPL");
