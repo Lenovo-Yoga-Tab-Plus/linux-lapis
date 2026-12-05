@@ -427,6 +427,21 @@ config DA9062_THERMAL
 	  zone.
 	  Compatible with the DA9062 and DA9061 PMICs.
 
+config LENOVO_SYS_TEMP
+	tristate "Lenovo TB520FU skin temperature estimate"
+	depends on THERMAL && OF
+	help
+	  Estimate front, back, and user skin temperatures on the Lenovo
+	  Yoga Tab Plus (TB520FU) from the board NTC zones, using the
+	  stock lapis coefficients.
+
+config LENOVO_THERMAL_CONTROL
+	tristate "Lenovo thermal control sysfs node"
+	depends on THERMAL && SYSFS
+	help
+	  Expose /sys/devices/system/cpu/cpu0/thermal/control, the node
+	  stock Lenovo userspace reads and writes.
+
 menu "Mediatek thermal drivers"
 depends on ARCH_MEDIATEK || COMPILE_TEST
 source "drivers/thermal/mediatek/Kconfig"
