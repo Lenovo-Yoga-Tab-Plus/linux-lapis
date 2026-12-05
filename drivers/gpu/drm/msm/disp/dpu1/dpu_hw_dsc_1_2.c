@@ -122,6 +122,11 @@ static void dpu_hw_dsc_config_1_2(struct dpu_hw_dsc *hw_dsc,
 	if (mode & DSC_MODE_VIDEO)
 		data |= BIT(9);
 
+	/* 10bpc slice edges use the full ICH error; 8bpc hardware leaves this clear. */
+	if (dsc->bits_per_component > 8 &&
+	    (hw_dsc->caps->features & BIT(DPU_DSC_FULL_ICH_PREC)))
+		data |= BIT(12);
+
 	data |= (_dsc_calc_output_buf_max_addr(hw_dsc, num_active_slice_per_enc) << 18);
 
 	DPU_REG_WRITE(hw, sblk->enc.base + ENC_DF_CTRL, data);
