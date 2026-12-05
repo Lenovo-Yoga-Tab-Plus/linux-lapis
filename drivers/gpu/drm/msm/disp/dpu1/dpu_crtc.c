@@ -12,13 +12,19 @@
 #include <linux/ktime.h>
 #include <linux/bits.h>
 
+#include <linux/hdmi.h>
+
 #include <drm/drm_atomic.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_mode.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_property.h>
 #include <drm/drm_rect.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_self_refresh_helper.h>
@@ -28,6 +34,7 @@
 #include "dpu_hw_ctl.h"
 #include "dpu_hw_dspp.h"
 #include "dpu_crtc.h"
+#include "dpu_pq_panel.h"
 #include "dpu_plane.h"
 #include "dpu_encoder.h"
 #include "dpu_vbif.h"
@@ -1524,6 +1531,159 @@ int dpu_crtc_check_mode_changed(struct drm_crtc_state *old_crtc_state,
 	return 0;
 }
 
+static void dpu_crtc_hdr_gamma_release(struct drm_device *dev, void *data)
+{
+	struct dpu_crtc *dpu_crtc = data;
+
+	drm_property_blob_put(dpu_crtc->hdr_gamma);
+	dpu_crtc->hdr_gamma = NULL;
+	drm_property_blob_put(dpu_crtc->user_gamma);
+	dpu_crtc->user_gamma = NULL;
+}
+
+static bool dpu_crtc_output_is_pq(struct drm_crtc *crtc,
+				  struct drm_crtc_state *crtc_state)
+{
+	struct drm_connector_list_iter conn_iter;
+	struct drm_connector *conn;
+	bool pq = false;
+
+	drm_connector_list_iter_begin(crtc->dev, &conn_iter);
+	drm_for_each_connector_iter(conn, &conn_iter) {
+		const struct drm_connector_state *st;
+		const struct hdr_output_metadata *meta;
+
+		st = drm_atomic_get_new_connector_state(crtc_state->state, conn);
+		if (!st)
+			st = conn->state;
+		if (!st || st->crtc != crtc)
+			continue;
+		if (!st->hdr_output_metadata ||
+		    st->hdr_output_metadata->length < sizeof(*meta))
+			continue;
+
+		meta = st->hdr_output_metadata->data;
+		if (meta->hdmi_metadata_type1.eotf == HDMI_EOTF_SMPTE_ST2084) {
+			pq = true;
+			break;
+		}
+	}
+	drm_connector_list_iter_end(&conn_iter);
+
+	return pq;
+}
+
+/*
+ * Build the DSPP curve for a PQ framebuffer on the gamma-2.2 panel.
+ * A userspace ramp, when present, is sampled at the panel code so night
+ * light still applies after the EOTF. A linear ramp samples back to the
+ * panel code itself.
+ */
+static struct drm_property_blob *
+dpu_crtc_compose_hdr_gamma(struct drm_device *dev,
+			   const struct drm_color_lut *user,
+			   unsigned int nuser)
+{
+	struct drm_color_lut *lut;
+	struct drm_property_blob *blob;
+	unsigned int i;
+
+	lut = kcalloc(DPU_GAMMA_LUT_SIZE, sizeof(*lut), GFP_KERNEL);
+	if (!lut)
+		return NULL;
+
+	for (i = 0; i < DPU_GAMMA_LUT_SIZE; i++) {
+		u16 panel = dpu_pq_panel_code[i];
+
+		if (user && nuser == DPU_GAMMA_LUT_SIZE) {
+			lut[i].red = user[panel].red;
+			lut[i].green = user[panel].green;
+			lut[i].blue = user[panel].blue;
+		} else {
+			u16 code = DIV_ROUND_CLOSEST((u32)panel * 65535, 1023);
+
+			lut[i].red = code;
+			lut[i].green = code;
+			lut[i].blue = code;
+		}
+	}
+
+	blob = drm_property_create_blob(dev, sizeof(*lut) * DPU_GAMMA_LUT_SIZE, lut);
+	kfree(lut);
+	return blob;
+}
+
+static bool dpu_crtc_gamma_same(const struct drm_property_blob *a,
+				const struct drm_property_blob *b)
+{
+	if (a == b)
+		return true;
+	if (!a || !b || a->length != b->length)
+		return false;
+
+	return !memcmp(a->data, b->data, a->length);
+}
+
+/*
+ * The NT36532 stays on its gamma-2.2, 10-bit DSC link. There is no
+ * enter-HDR command. GNOME sets the PQ EOTF and leaves its gamma ramp
+ * installed, so PQ codes were displayed as gamma and the desktop went
+ * white. Compose the PQ-to-panel curve with that ramp. 417.7 cd/m2 lands
+ * on full white and anything above clips. Turning HDR off restores the
+ * ramp userspace had set.
+ */
+static void dpu_crtc_program_hdr_gamma(struct drm_crtc *crtc,
+				       struct drm_crtc_state *crtc_state)
+{
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct drm_property_blob *user = crtc_state->gamma_lut;
+	struct drm_property_blob *blob;
+	const struct drm_color_lut *entries;
+	unsigned int n;
+	bool pq;
+
+	if (user == dpu_crtc->hdr_gamma)
+		user = dpu_crtc->user_gamma;
+
+	pq = dpu_crtc_output_is_pq(crtc, crtc_state);
+	if (!pq) {
+		if (dpu_crtc->hdr_gamma &&
+		    crtc_state->gamma_lut == dpu_crtc->hdr_gamma &&
+		    drm_property_replace_blob(&crtc_state->gamma_lut,
+					      dpu_crtc->user_gamma))
+			crtc_state->color_mgmt_changed = true;
+		return;
+	}
+
+	if (dpu_crtc->hdr_gamma &&
+	    dpu_crtc_gamma_same(user, dpu_crtc->user_gamma)) {
+		if (drm_property_replace_blob(&crtc_state->gamma_lut,
+					      dpu_crtc->hdr_gamma))
+			crtc_state->color_mgmt_changed = true;
+		return;
+	}
+
+	entries = user ? user->data : NULL;
+	n = user ? user->length / sizeof(*entries) : 0;
+	blob = dpu_crtc_compose_hdr_gamma(crtc->dev, entries, n);
+	if (!blob)
+		return;
+
+	if (!dpu_crtc->hdr_gamma) {
+		dpu_crtc->hdr_gamma = blob;
+		if (drmm_add_action_or_reset(crtc->dev, dpu_crtc_hdr_gamma_release,
+					     dpu_crtc))
+			return;
+	} else {
+		drm_property_blob_put(dpu_crtc->hdr_gamma);
+		dpu_crtc->hdr_gamma = blob;
+	}
+
+	drm_property_replace_blob(&dpu_crtc->user_gamma, user);
+	if (drm_property_replace_blob(&crtc_state->gamma_lut, dpu_crtc->hdr_gamma))
+		crtc_state->color_mgmt_changed = true;
+}
+
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
@@ -1538,6 +1698,8 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	int rc = 0;
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+
+	dpu_crtc_program_hdr_gamma(crtc, crtc_state);
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
