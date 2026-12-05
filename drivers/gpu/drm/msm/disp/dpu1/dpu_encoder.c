@@ -1983,27 +1983,63 @@ int dpu_encoder_vsync_time(struct drm_encoder *drm_enc, ktime_t *wakeup_time)
 
 static u32
 dpu_encoder_dsc_initial_line_calc(struct drm_dsc_config *dsc,
-				  u32 enc_ip_width)
+				  u32 enc_ip_width, u32 dsc_common_mode)
 {
-	int ssm_delay, total_pixels, soft_slice_per_enc;
-
-	soft_slice_per_enc = enc_ip_width / dsc->slice_width;
+	int bpc = dsc->bits_per_component;
+	int bpp = dsc->bits_per_pixel >> 4;
+	int soft_slice = dsc->slice_width ? enc_ip_width / dsc->slice_width : 1;
+	int multiplex = (dsc_common_mode & DSC_MODE_MULTIPLEX) ? 1 : 0;
+	int split = (dsc_common_mode & DSC_MODE_SPLIT_PANEL) ? 1 : 0;
+	int rtl_max_bpc = 10;
+	int rtl_output_data_width = 64;
+	int pipeline_latency = 28;
+	int container_slice_width = dsc->native_422 ? dsc->slice_width / 2 :
+						      dsc->slice_width;
+	int max_muxword_size = rtl_max_bpc >= 12 ? 64 : 48;
+	int max_se_size = 4 * (rtl_max_bpc + 1);
+	int max_ssm_delay = max_se_size + max_muxword_size - 1;
+	int mux_word_size = bpc >= 12 ? 64 : 48;
+	int compress_bpp_group = dsc->native_422 ? 2 * bpp : bpp;
+	int num_ss = soft_slice > 0 ? soft_slice : 1;
+	int input_ssm_out_latency, ob_data_width, obuf_latency, base_hs_latency;
+	int chunk_size, chunk_bits, extra_bits, extra_latency;
+	int ob_4, ob_3;
 
 	/*
-	 * minimum number of initial line pixels is a sum of:
-	 * 1. sub-stream multiplexer delay (83 groups for 8bpc,
-	 *    91 for 10 bpc) * 3
-	 * 2. for two soft slice cases, add extra sub-stream multiplexer * 3
-	 * 3. the initial xmit delay
-	 * 4. total pipeline delay through the "lock step" of encoder (47)
-	 * 5. 6 additional pixels as the output of the rate buffer is
-	 *    48 bits wide
+	 * Stock sde_encoder_dce.c. Two soft slices need a whole compressed
+	 * chunk of output-buffer delay for the slice mux. The older estimate
+	 * (one extra SSM delay) is one line short here, and the 144 Hz porch
+	 * is too short to hide that, so each slice edge draws a vertical line.
 	 */
-	ssm_delay = ((dsc->bits_per_component < 10) ? 84 : 92);
-	total_pixels = ssm_delay * 3 + dsc->initial_xmit_delay + 47;
-	if (soft_slice_per_enc > 1)
-		total_pixels += (ssm_delay * 3);
-	return DIV_ROUND_UP(total_pixels, dsc->slice_width);
+	if (!container_slice_width || !compress_bpp_group)
+		return 1;
+
+	chunk_size = dsc->slice_chunk_size;
+	if (!chunk_size)
+		chunk_size = DIV_ROUND_UP(dsc->slice_width * bpp, 8);
+
+	input_ssm_out_latency = pipeline_latency +
+				3 * (max_ssm_delay + 2) * num_ss;
+	ob_4 = rtl_output_data_width >= 2 * max_muxword_size ?
+	       rtl_output_data_width : 2 * rtl_output_data_width;
+	ob_3 = rtl_output_data_width >= max_muxword_size ?
+	       rtl_output_data_width : 2 * rtl_output_data_width;
+	ob_data_width = (dsc->native_420 || dsc->native_422) ? ob_4 : ob_3;
+	obuf_latency = DIV_ROUND_UP(9 * ob_data_width + mux_word_size,
+				    compress_bpp_group) + 1;
+	base_hs_latency = dsc->initial_xmit_delay + input_ssm_out_latency +
+			  obuf_latency;
+	chunk_bits = 8 * chunk_size;
+	if (split && multiplex)
+		extra_bits = chunk_bits;
+	else if (num_ss > 1 && ob_data_width > compress_bpp_group)
+		extra_bits = chunk_bits;
+	else
+		extra_bits = ((ob_data_width - compress_bpp_group) * chunk_bits) >>
+			     (ob_data_width == 128 ? 7 : 6);
+	extra_latency = DIV_ROUND_UP(extra_bits, compress_bpp_group);
+
+	return DIV_ROUND_UP(base_hs_latency + extra_latency, container_slice_width);
 }
 
 static void dpu_encoder_dsc_pipe_cfg(struct dpu_hw_ctl *ctl,
@@ -2071,7 +2107,8 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 	intf_ip_w = this_frame_slices * dsc->slice_width;
 
 	enc_ip_w = intf_ip_w / num_dsc;
-	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w,
+							  dsc_common_mode);
 
 	for (i = 0; i < num_dsc; i++)
 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
