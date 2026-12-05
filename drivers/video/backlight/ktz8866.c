@@ -431,26 +431,7 @@ static ssize_t reg_dump_show(struct device *dev,/* &i2c_client->dev */
 	return sysfs_emit(buf, "%s\n", debug_buf);
 }
 
-static ssize_t reg_dump_store(struct device *dev,
-			      struct device_attribute *attr,
-			      const char *buf, size_t size)
-{
-	int ret, val, reg, dual;
-
-	ret = sscanf(buf, "%x %x %d", &reg, &val, &dual);
-	if (ret != 3)
-		return -EINVAL;
-
-	pr_err("write %x to %x, dual ? %s", val, reg, dual ? "true" : "false");
-	if (dual)
-		ktz8866_ic_write_byte_dual(reg, val);
-	else
-		ktz8866_ic_write_byte_single(reg, val);
-
-	return size;
-}
-
-static DEVICE_ATTR_RW(reg_dump);
+static DEVICE_ATTR_RO(reg_dump);
 
 static ssize_t hbm_level_show(struct device *dev,
 			      struct device_attribute *attr, char *buf)
@@ -494,6 +475,58 @@ static ssize_t hbm_level_store(struct device *dev,
 }
 
 static DEVICE_ATTR_RW(hbm_level);
+
+static ssize_t hbm_show(struct device *dev, struct device_attribute *attr,
+			char *buf)
+{
+	struct backlight_device *bd = to_backlight_device(dev);
+	struct ktz8866 *ktz = bl_get_data(bd);
+	unsigned int level;
+
+	if (ktz->num_hbm_levels <= 0)
+		return -ENODEV;
+
+	mutex_lock(&ktz->hbm_lock);
+	level = ktz->hbm_level;
+	mutex_unlock(&ktz->hbm_lock);
+
+	return sysfs_emit(buf, "%u\n", level);
+}
+
+static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t size)
+{
+	struct backlight_device *bd = to_backlight_device(dev);
+	struct ktz8866 *ktz = bl_get_data(bd);
+	unsigned int level;
+	int ret;
+
+	if (ktz->num_hbm_levels <= 0)
+		return -ENODEV;
+
+	ret = kstrtouint(buf, 0, &level);
+	if (ret)
+		return ret;
+	if (level >= (unsigned int)ktz->num_hbm_levels)
+		return -EINVAL;
+
+	mutex_lock(&ktz->hbm_lock);
+	ktz->hbm_level = level;
+	ret = ktz8866_hbm_apply(ktz);
+	mutex_unlock(&ktz->hbm_lock);
+
+	return ret ? ret : size;
+}
+static DEVICE_ATTR_RW(hbm);
+
+static struct attribute *ktz8866_bl_attrs[] = {
+	&dev_attr_hbm.attr,
+	NULL,
+};
+
+static const struct attribute_group ktz8866_bl_group = {
+	.attrs = ktz8866_bl_attrs,
+};
 
 static struct attribute *ktz8866_reg_attrs[] = {
 	&dev_attr_reg_dump.attr,
@@ -614,6 +647,10 @@ static int ktz8866_probe(struct i2c_client *client)
 				"failed to register backlight device\n");
 
 	i2c_set_clientdata(client, backlight_dev);
+
+	ret = devm_device_add_group(&backlight_dev->dev, &ktz8866_bl_group);
+	if (ret)
+		return dev_err_probe(&client->dev, ret, "hbm attribute\n");
 
 	priv = ktz;
 	ktz8866_init(ktz);
