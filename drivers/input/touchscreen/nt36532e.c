@@ -53,6 +53,11 @@
 #define NVT_CMD_SLEEP 0x11
 #define NVT_EXT_CMD 0x7f
 #define NVT_CMD_SUPPORT_PEN 0x7b
+/* Lenovo NT36XXX extended commands. 0x7C is the pen uplink, not the vibrator. */
+#define NVT_CMD_GAME_MODE 0x79
+#define NVT_CMD_PEN_ID 0x7a
+#define NVT_CMD_PEN_UPLINK 0x7c
+#define NVT_EXT_EDGE_GRID 0x01
 #define NVT_PEN_VIBRATOR_ON 0x16
 #define NVT_PEN_VIBRATOR_OFF 0x17
 /* Firmware status packets: byte 1 carries ID 30, byte 2 the function page. */
@@ -101,6 +106,12 @@ struct nt36532e {
 	bool pen_in_range, pen_contact;
 	int pen_scan_type, pen_command_error;
 	int pen_vibrator, pen_vibrator_error;
+	u8 pen_uplink, game_mode;
+	u8 panel_direction;
+	u8 edge_deg, edge_dir;
+	u16 edge_y1, edge_y2;
+	u8 pen_id[9];
+	bool pen_id_valid;
 	int last_error;
 	u8 *tx, *rx;
 	size_t xfer_size;
@@ -612,8 +623,15 @@ static void nvt_report_pen(struct nt36532e *ts, const u8 *d)
 		memcpy(ts->pen_hit, d, sizeof(ts->pen_hit));
 		ts->pen_hit_valid = true;
 	}
+	if (d[66] == 0xf1) {
+		/* Pen ID packet. Coordinates are not in this frame. */
+		memcpy(ts->pen_id, d + 67, sizeof(ts->pen_id));
+		ts->pen_id_valid = true;
+		nvt_pen_release(ts);
+		return;
+	}
 	if (d[66] == 0xff || d[66] == 0xf0) {
-		/* No pen, or an ID packet without coordinates (vendor behavior). */
+		/* No pen, or a MAC packet without coordinates. */
 		nvt_pen_release(ts);
 		return;
 	}
@@ -663,31 +681,44 @@ static void nvt_report_pen(struct nt36532e *ts, const u8 *d)
  * Lenovo's NT36XXX driver enables the Tab Pen with host command 0x7B.
  * Status 0 disables it, 1 reports the pen, 2 starts BLE pairing, 3 stops it.
  */
-static int nvt_host_command(struct nt36532e *ts, u8 command, u8 argument)
+static int nvt_host_payload(struct nt36532e *ts, const u8 *payload, size_t len)
 {
-	u8 buf[3] = { 0 };
+	u8 buf[10] = { 0 };
 	int ret, attempt;
 
+	if (!len || len > 9)
+		return -EINVAL;
 	ret = nvt_set_page(ts, NVT_EVENT_BUF_ADDR);
 	if (ret)
 		return ret;
 	for (attempt = 0; attempt < 5; attempt++) {
 		buf[0] = NVT_EVENT_HOST_CMD;
-		buf[1] = command;
-		buf[2] = argument;
-		ret = nvt_spi_write(ts, buf, sizeof(buf));
+		memcpy(buf + 1, payload, len);
+		ret = nvt_spi_write(ts, buf, len + 1);
 		if (ret)
 			return ret;
 		msleep(20);
 		buf[0] = NVT_EVENT_HOST_CMD;
 		buf[1] = 0xff;
-		ret = nvt_spi_read(ts, buf, sizeof(buf));
+		ret = nvt_spi_read(ts, buf, 3);
 		if (ret)
 			return ret;
 		if (!buf[1])
 			return 0;
 	}
 	return -ETIMEDOUT;
+}
+
+static int nvt_host_command(struct nt36532e *ts, u8 command, u8 argument)
+{
+	u8 payload[2] = { command, argument };
+
+	return nvt_host_payload(ts, payload, sizeof(payload));
+}
+
+static int nvt_host_command_only(struct nt36532e *ts, u8 command)
+{
+	return nvt_host_payload(ts, &command, 1);
 }
 
 static int nvt_send_pen_command(struct nt36532e *ts, u8 command)
@@ -760,10 +791,8 @@ static void nvt_pen_rate_work(struct work_struct *work)
 
 /*
  * The firmware announces a nearby stylus (DETECT) and later confirms that pen
- * scanning runs (ENTER). The panel only scans the pen at 120, 60 and 30 Hz.
- * Ask the panel to use that timing while the pen is near. Userspace keeps its
- * selected mode, including 144 Hz, and the link returns to it after the pen
- * leaves. Userspace still gets the detect uevent.
+ * scanning runs (ENTER). Android leaves the refresh rate alone; the 144 Hz
+ * page arms the pen with its own gate. Userspace still gets the detect uevent.
  */
 static bool nvt_stylus_state(struct nt36532e *ts, const u8 *d)
 {
@@ -959,6 +988,237 @@ static ssize_t pen_vibrator_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(pen_vibrator);
 
+static int nvt_pen_ready(struct nt36532e *ts)
+{
+	if (!ts->pen_support)
+		return -EOPNOTSUPP;
+	if (!ts->irq_enabled)
+		return -EBUSY;
+	return 0;
+}
+
+static void nvt_pen_uplink_pressure(struct nt36532e *ts, u8 uplink)
+{
+	if (!ts->pen || !ts->pen->absinfo)
+		return;
+	ts->pen->absinfo[ABS_PRESSURE].maximum =
+		uplink ? 8191 : ts->pen_max_pressure;
+}
+
+static ssize_t pen_uplink_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	ssize_t len;
+
+	mutex_lock(&ts->lock);
+	len = sysfs_emit(buf, "%u\n", ts->pen_uplink);
+	mutex_unlock(&ts->lock);
+	return len;
+}
+
+static ssize_t pen_uplink_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	unsigned int uplink;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &uplink);
+	if (ret)
+		return ret;
+	if (uplink > 1)
+		return -EINVAL;
+	mutex_lock(&ts->lock);
+	ret = nvt_pen_ready(ts);
+	if (!ret)
+		ret = nvt_host_command(ts, NVT_CMD_PEN_UPLINK, uplink);
+	if (!ret) {
+		ts->pen_uplink = uplink;
+		nvt_pen_uplink_pressure(ts, uplink);
+	}
+	mutex_unlock(&ts->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(pen_uplink);
+
+static ssize_t game_mode_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	ssize_t len;
+
+	mutex_lock(&ts->lock);
+	len = sysfs_emit(buf, "%u\n", ts->game_mode);
+	mutex_unlock(&ts->lock);
+	return len;
+}
+
+static u8 nvt_game_mode_sub(u8 mode)
+{
+	static const u8 sub[] = { 0x00, 0x02, 0x01 };
+
+	return mode < ARRAY_SIZE(sub) ? sub[mode] : sub[0];
+}
+
+static ssize_t game_mode_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	unsigned int mode;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &mode);
+	if (ret)
+		return ret;
+	if (mode > 2)
+		return -EINVAL;
+	mutex_lock(&ts->lock);
+	ret = nvt_pen_ready(ts);
+	if (!ret)
+		ret = nvt_host_command(ts, NVT_CMD_GAME_MODE,
+				       nvt_game_mode_sub(mode));
+	if (!ret)
+		ts->game_mode = mode;
+	mutex_unlock(&ts->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(game_mode);
+
+static ssize_t panel_direction_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	ssize_t len;
+
+	mutex_lock(&ts->lock);
+	len = sysfs_emit(buf, "%u\n", ts->panel_direction);
+	mutex_unlock(&ts->lock);
+	return len;
+}
+
+static ssize_t panel_direction_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	static const u8 cmd[] = { 0xba, 0xbb, 0xbd, 0xbc };
+	unsigned int direction;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &direction);
+	if (ret)
+		return ret;
+	if (direction > 3)
+		return -EINVAL;
+	mutex_lock(&ts->lock);
+	ret = nvt_pen_ready(ts);
+	if (!ret)
+		ret = nvt_host_command_only(ts, cmd[direction]);
+	if (!ret)
+		ts->panel_direction = direction;
+	mutex_unlock(&ts->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(panel_direction);
+
+static ssize_t edge_grid_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	ssize_t len;
+
+	mutex_lock(&ts->lock);
+	len = sysfs_emit(buf, "%u,%u,%u,%u\n", ts->edge_deg, ts->edge_dir,
+			 ts->edge_y1, ts->edge_y2);
+	mutex_unlock(&ts->lock);
+	return len;
+}
+
+static ssize_t edge_grid_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	unsigned int deg, dir, y1, y2;
+	u8 payload[8];
+	int ret;
+
+	if (sscanf(buf, "%u,%u,%u,%u", &deg, &dir, &y1, &y2) != 4)
+		return -EINVAL;
+	if (deg > 255 || dir > 255 || y1 > 65535 || y2 > 65535)
+		return -EINVAL;
+	payload[0] = NVT_EXT_CMD;
+	payload[1] = NVT_EXT_EDGE_GRID;
+	payload[2] = deg;
+	payload[3] = dir;
+	payload[4] = y1;
+	payload[5] = y1 >> 8;
+	payload[6] = y2;
+	payload[7] = y2 >> 8;
+	mutex_lock(&ts->lock);
+	ret = nvt_pen_ready(ts);
+	if (!ret)
+		ret = nvt_host_payload(ts, payload, sizeof(payload));
+	if (!ret) {
+		ts->edge_deg = deg;
+		ts->edge_dir = dir;
+		ts->edge_y1 = y1;
+		ts->edge_y2 = y2;
+	}
+	mutex_unlock(&ts->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(edge_grid);
+
+static ssize_t pen_id_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	ssize_t len;
+	u32 sn;
+	u16 vid, pid;
+
+	mutex_lock(&ts->lock);
+	if (!ts->pen_id_valid) {
+		len = sysfs_emit(buf, "none\n");
+		goto out;
+	}
+	sn = (u32)ts->pen_id[0] | ((u32)ts->pen_id[1] << 8) |
+	     ((u32)(ts->pen_id[2] & 0x3f) << 16);
+	vid = (u16)((ts->pen_id[2] >> 6) | ((ts->pen_id[3] & 0x3f) << 2)) |
+	      ((u16)((ts->pen_id[3] >> 6) | ((ts->pen_id[4] & 0x3f) << 2)) << 8);
+	pid = (u16)((ts->pen_id[4] >> 6) | ((ts->pen_id[5] & 0x3f) << 2)) |
+	      ((u16)((ts->pen_id[5] >> 6) | ((ts->pen_id[6] & 0x3f) << 2)) << 8);
+	len = sysfs_emit(buf, "type=%u pid=%03x vid=%03x sn=%05x\n",
+			 ts->pen_id[8], pid, vid, sn);
+out:
+	mutex_unlock(&ts->lock);
+	return len;
+}
+
+static ssize_t pen_id_store(struct device *dev, struct device_attribute *attr,
+			    const char *buf, size_t count)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	unsigned int enable;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &enable);
+	if (ret)
+		return ret;
+	if (enable > 1)
+		return -EINVAL;
+	mutex_lock(&ts->lock);
+	ret = nvt_pen_ready(ts);
+	if (!ret)
+		ret = nvt_host_command(ts, NVT_CMD_PEN_ID, enable);
+	if (!ret && enable)
+		ts->pen_id_valid = false;
+	mutex_unlock(&ts->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(pen_id);
+
 static ssize_t pen_stats_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
@@ -1010,6 +1270,11 @@ static DEVICE_ATTR_RO(pen_frame);
 static struct attribute *nvt_attrs[] = {
 	&dev_attr_touch_stats.attr,
 	&dev_attr_pen_scan.attr,
+	&dev_attr_pen_uplink.attr,
+	&dev_attr_game_mode.attr,
+	&dev_attr_panel_direction.attr,
+	&dev_attr_edge_grid.attr,
+	&dev_attr_pen_id.attr,
 	&dev_attr_pen_vibrator.attr,
 	&dev_attr_pen_stats.attr,
 	&dev_attr_pen_frame.attr,
@@ -1150,7 +1415,23 @@ static void nvt_resume_work(struct work_struct *work)
 				 ts->pen_command_error);
 			ts->pen_scan_type = -1;
 		} else {
+			int uplink;
+
 			ts->pen_scan_type = pen_status;
+			/*
+			 * Android reapplies the pen uplink after the firmware
+			 * is running. 0 is 372 us, 1 is 483 us. The boot value
+			 * is 372 us.
+			 */
+			uplink = nvt_host_command(ts, NVT_CMD_PEN_UPLINK,
+						  ts->pen_uplink);
+			if (uplink)
+				dev_warn(dev, "pen uplink %u failed: %d\n",
+					 ts->pen_uplink, uplink);
+			else
+				nvt_pen_uplink_pressure(ts, ts->pen_uplink);
+			nvt_host_command(ts, NVT_CMD_GAME_MODE,
+					 nvt_game_mode_sub(ts->game_mode));
 		}
 	}
 	dev_info(dev,
