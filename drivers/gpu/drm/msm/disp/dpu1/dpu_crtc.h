@@ -183,6 +183,11 @@ struct dpu_crtc {
 	struct dpu_core_perf_params cur_perf;
 
 	struct dpu_crtc_smmu_state_data smmu_state;
+
+	/* PQ-to-panel gamma installed while HDR_OUTPUT_METADATA selects ST 2084. */
+	struct drm_property_blob *hdr_gamma;
+	/* Userspace gamma the PQ curve was composed with, restored when HDR turns off. */
+	struct drm_property_blob *user_gamma;
 };
 
 #define to_dpu_crtc(x) container_of(x, struct dpu_crtc, base)
