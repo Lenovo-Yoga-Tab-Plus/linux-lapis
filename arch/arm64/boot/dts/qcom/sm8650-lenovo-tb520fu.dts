@@ -162,6 +162,93 @@
 				};
 			};
 		};
+
+		/*
+		 * Remaining stock listeners for lenovo,sys-temp. Channel
+		 * numbers are the live_merged.dts thermal-sensors cells.
+		 * Trips sit at the stock 125 C placeholder so these zones
+		 * are visible without becoming cooling inputs.
+		 */
+		cam-flash-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX2_THM_100K_PU(1)>;
+
+			trips {
+				cam_flash_alert: trip0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+			};
+		};
+
+		rear-tof-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX5_THM_100K_PU(1)>;
+
+			trips {
+				rear_tof_alert: trip0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+			};
+		};
+
+		fast-chg-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX4_GPIO_100K_PU(1)>;
+
+			trips {
+				fast_chg_alert: trip0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+			};
+		};
+
+		back-chg-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_GPIO_100K_PU(1)>;
+
+			trips {
+				back_chg_alert: trip0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+			};
+		};
+
+		top-chg-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX6_THM_100K_PU(7)>;
+
+			trips {
+				top_chg_alert: trip0 {
+					temperature = <125000>;
+					hysteresis = <1000>;
+					type = "passive";
+				};
+			};
+		};
+	};
+
+	/*
+	 * Stock lenovo,sys-temp. Publishes front/back/user/hbm estimates
+	 * from the eleven listener zones above, using the lapis coefficients.
+	 */
+	lenovo-sys-temp {
+		compatible = "lenovo,sys-temp";
+		lenovo,temperature-names = "front_temp", "back_temp", "user_temp",
+					   "user_front_temp", "user_back_temp", "hbm_temp";
+		lenovo,sensor-listener-names = "quiet-therm", "batt1-therm",
+					       "rear-tof-therm", "ufs-therm",
+					       "cam-flash-therm", "fast-chg-therm",
+					       "wlan-therm", "skin-msm-therm",
+					       "usb1-conn-therm", "top-chg-therm",
+					       "back-chg-therm";
 	};
 
 	aliases {
@@ -975,6 +1062,27 @@
 	};
 };
 
+/*
+ * QUPv3 WRAP1 SE0 (0xa80000, stock qupv3_se0_i2c): NXP SN110 NFC.
+ * Stock clock is 1 MHz. clkreq is gpio35; nxp-nci does not drive it,
+ * so the pin is held as an input.
+ */
+&i2c0 {
+	clock-frequency = <1000000>;
+	pinctrl-0 = <&qup_i2c0_data_clk>, <&nfc_default>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	nfc@28 {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <75 IRQ_TYPE_LEVEL_HIGH>;
+		enable-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+	};
+};
+
 &gpi_dma1 {
 	status = "okay";
 };
@@ -1037,7 +1145,11 @@
 		#cooling-cells = <2>;
 
 		/*
-		 * Values from the stock "lenovo,ktz8866" init-cmds:
+		 * Values from the stock "lenovo,ktz8866" init-cmds. The stock
+		 * lenovo,i2c_bl_booster node programs this same sequence
+		 * (ktz8866, max 2047); this driver already does that, so the
+		 * booster is not instantiated on top.
+		 *
 		 * 0x0c=0x2e 0x0d/0x0e=0x24 (5.8 V) 0x03=0xc5 0x02=0xfb
 		 * 0x14=0x88 0x15=0x9d 0x08=0x7f (all six LED strings).
 		 * Only the primary IC supplies the LCD bias rails.
@@ -1109,6 +1221,11 @@
 	 * only for now — intercalating it into the SS PHY graph hung boot and
 	 * left MSM without a DRM card. Revisit the graph once the mux path is
 	 * proven with the Type-C switch callbacks alone.
+	 *
+	 * Stock also describes an ON Semi redriver at 0x1c on this bus
+	 * (onnn,redriver) with status = "disabled", and ships only the
+	 * binary redriver.ko. There is no register programming to port,
+	 * and the node stays off as it does on the stock overlay.
 	 */
 	ps5169: redriver@30 {
 		compatible = "parade,ps5169";
@@ -1398,6 +1515,15 @@
 		input-enable;
 		power-source = <1>;
 	};
+
+	/*
+	 * Fast-charge thermistor on GPIO12. The pad has to be analog;
+	 * a digital buffer on this pin reads as about -13 C.
+	 */
+	pm8550_fast_chg_default: fast-chg-therm-state {
+		pins = "gpio12";
+		bias-high-impedance;
+	};
 };
 
 /*
@@ -1405,8 +1531,9 @@
  *   CCI0 master 0, CSIPHY4, MCLK0 @ GPIO100 / 19.2 MHz, reset GPIO7.
  * Front camera (stock qcom,cam-sensor1, the one facing the user):
  *   CCI1 master 0, CSIPHY0, MCLK3 @ GPIO103 / 19.2 MHz, reset GPIO109.
- * The rear SC202CS macro (stock qcom,cam-sensor2: CCI0 master 1, CSIPHY1,
- * MCLK1 @ GPIO101, reset GPIO15) is left out until it has a driver.
+ * Rear macro (stock qcom,cam-sensor2):
+ *   CCI0 master 1, CSIPHY1, MCLK1 @ GPIO101, reset GPIO15.
+ *   SmartSens SC202CS, 1600x1200, one MIPI lane.
  */
 &camss {
 	vdd-csiphy01-0p9-supply = <&vreg_l2i_0p88>;
@@ -1426,6 +1553,16 @@
 				clock-lanes = <7>;
 				data-lanes = <0 1 2 3>;
 				remote-endpoint = <&lapis_front_cam_ep>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+
+			lapis_csiphy1_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0>;
+				remote-endpoint = <&lapis_macro_cam_ep>;
 			};
 		};
 
@@ -1515,13 +1652,10 @@
 };
 
 /*
- * Rear macro: SmartSens SC202CS (2 MP) on CCI0 master 1, CSIPHY1,
- * MCLK1 @ GPIO101, reset GPIO15, WL2868C rails.
- *
- * CamX mode tables are in downstream/camera_extract/sc202cs_mode_tables.inc
- * (from vendor com.qti.sensormodule.lapis_lce_sc202cs_macro.bin). The chip
- * NACKs on this bus (reg 0x3107 → -6) and has no CSI endpoint yet, so the
- * node stays disabled until the power/CSI path is fixed.
+ * Rear macro: SmartSens SC202CS, 1600x1200, one MIPI lane, on CCI0
+ * master 1, CSIPHY1, MCLK1 @ GPIO101, reset GPIO15, WL2868C rails.
+ * Link clock is the published 360 MHz setting scaled from 24 MHz
+ * MCLK to the stock 19.2 MHz clock.
  */
 &cci0_i2c1 {
 	#address-cells = <1>;
@@ -1539,10 +1673,22 @@
 		assigned-clock-rates = <19200000>;
 		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
 		reset-gpios = <&tlmm 15 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam1_default>, <&cam1_reset_active>;
+		pinctrl-1 = <&cam1_sleep>, <&cam1_reset_suspend>;
+		pinctrl-names = "default", "sleep";
 		dovdd-supply = <&camera_ldo7>;
-		avdd-supply = <&camera_ldo3>;
 		dvdd-supply = <&camera_ldo2>;
-		status = "disabled";
+		/* AVDD is WL2868C LDO6. LDO3 is the front camera's rail. */
+		avdd-supply = <&camera_ldo6>;
+
+		port {
+			lapis_macro_cam_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0>;
+				link-frequencies = /bits/ 64 <288000000>;
+				remote-endpoint = <&lapis_csiphy1_ep>;
+			};
+		};
 	};
 };
 
@@ -1630,6 +1776,9 @@
 };
 
 &pmk8550_vadc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pm8550_fast_chg_default>;
+
 	channel@103 {
 		reg = <ADC5_GEN3_DIE_TEMP(1)>;
 		label = "pm8550_die_temp";
@@ -1695,13 +1844,78 @@
 		qcom,pre-scaling = <1 1>;
 		qcom,adc-tm;
 	};
+
+	channel@145 {
+		reg = <ADC5_GEN3_AMUX2_THM_100K_PU(1)>;
+		label = "cam-flash-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
+	channel@148 {
+		reg = <ADC5_GEN3_AMUX5_THM_100K_PU(1)>;
+		label = "rear-tof-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
+	channel@14a {
+		reg = <ADC5_GEN3_AMUX1_GPIO_100K_PU(1)>;
+		label = "back-chg-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
+	channel@14d {
+		reg = <ADC5_GEN3_AMUX4_GPIO_100K_PU(1)>;
+		label = "fast-chg-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
+	channel@749 {
+		reg = <ADC5_GEN3_AMUX6_THM_100K_PU(7)>;
+		label = "top-chg-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
 };
 
-/* PM8550B high-voltage haptics (stock qcom,hv-haptics@f000,
- * vmax 1700 mV, LRA 5872 us). No upstream driver for qcom,hv-haptics
- * on PM8550B in this tree yet; enable once the driver lands.
- * &pm8550b_haptics { status = "okay"; };
+/*
+ * PM8550B high-voltage haptics. Stock qcom,hv-haptics@f000:
+ * vmax 1700 mV, LRA period 5880 us, brake pattern ff 3f 1f.
+ * hap_cfg SDAM is not described in this tree, so closed-loop brake
+ * values are not stored across reboot. The Awinic I2C haptics stay
+ * unwired: no source, and their pins are the keyboard and fingerprint.
  */
+&pm8550b {
+	pm8550b_haptics: haptics@f000 {
+		compatible = "qcom,hv-haptics";
+		reg = <0xf000>, <0xf100>, <0xf200>;
+		interrupts = <0x7 0xf0 0x1 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "fifo-empty";
+		qcom,vmax-mv = <1700>;
+		qcom,brake-mode = <1>;
+		qcom,brake-pattern = [ff 3f 1f];
+		qcom,lra-period-us = <5880>;
+		qcom,drv-sig-shape = <1>;
+		qcom,brake-sig-shape = <1>;
+
+		qcom,hap-swr-slave-reg {
+			regulator-name = "hap-swr-slave-reg";
+		};
+	};
+};
 
 &pm8550b_eusb2_repeater {
 	vdd18-supply = <&vreg_l15b_1p8>;
@@ -1739,7 +1953,7 @@
 	status = "okay";
 };
 
-/* QUPv3 WRAP1 (0xac0000): hosts &i2c3, &spi4, &i2c6, &i2c7 */
+/* QUPv3 WRAP1 (0xac0000): hosts &i2c0, &i2c3, &spi4, &i2c6, &i2c7 */
 &qupv3_id_0 {
 	status = "okay";
 };
@@ -1929,6 +2143,32 @@
 		bias-disable;
 	};
 
+	/* NFC: irq gpio75, enable gpio34, clkreq gpio35 (input only). */
+	nfc_default: nfc-default-state {
+		irq-pins {
+			pins = "gpio75";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+			input-enable;
+		};
+
+		enable-pins {
+			pins = "gpio34";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		clkreq-pins {
+			pins = "gpio35";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+			input-enable;
+		};
+	};
+
 	pen_charger_default: pen-charger-default-state {
 		enable-pins {
 			pins = "gpio178";
@@ -1967,6 +2207,22 @@
 		drive-strength = <2>;
 		bias-disable;
 		output-low;
+	};
+
+	cam1_reset_active: cam1-reset-active-state {
+		pins = "gpio15";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	cam1_reset_suspend: cam1-reset-suspend-state {
+		pins = "gpio15";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
 	};
 
 	cam0_reset_suspend: cam0-reset-suspend-state {
