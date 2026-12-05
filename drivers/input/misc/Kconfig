@@ -126,6 +126,18 @@ config INPUT_ATMEL_CAPTOUCH
 	  To compile this driver as a module, choose M here: the
 	  module will be called atmel_captouch.
 
+config INPUT_QCOM_HV_HAPTICS
+	tristate "Qualcomm high-voltage PMIC haptics"
+	depends on MFD_SPMI_PMIC || COMPILE_TEST
+	depends on INPUT
+	help
+	  Driver for the high-voltage haptics block in Qualcomm PMICs
+	  (PM8550B on the TB520FU). It registers an input force-feedback
+	  device and drives an LRA at the voltage and period from device
+	  tree. The module is qcom-hv-haptics.
+
+	  To compile this driver as a module, choose M here.
+
 config INPUT_AW86927
 	tristate "Awinic AW86927 Haptic Driver Support"
 	depends on I2C && INPUT
