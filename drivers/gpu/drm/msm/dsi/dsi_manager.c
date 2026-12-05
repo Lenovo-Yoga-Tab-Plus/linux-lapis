@@ -9,6 +9,7 @@
 #include "dsi.h"
 
 #include <drm/panel-novatek-nt36532.h>
+#include <linux/suspend.h>
 
 #define DSI_CLOCK_MASTER	DSI_0
 #define DSI_CLOCK_SLAVE		DSI_1
@@ -205,7 +206,29 @@ struct dsi_bridge {
 	int id;
 	bool mode_switch_failed;
 	bool panel_scaling;
+	/* Host stayed powered across a userspace CRTC disable. */
+	bool link_held;
+	/* Stored mode does not match the timing still in the controller. */
+	bool timing_dirty;
 };
+
+static bool dsi_session_hold(struct dsi_bridge *dsi_bridge)
+{
+	return !dsi_bridge->mode_switch_failed &&
+	       READ_ONCE(pm_suspend_target_state) == PM_SUSPEND_ON;
+}
+
+static bool dsi_crtc_stays_active(struct drm_bridge *bridge)
+{
+	struct drm_crtc *crtc = bridge->encoder ? bridge->encoder->crtc : NULL;
+	struct drm_crtc_state *old_state;
+
+	if (!crtc || !crtc->state || !crtc->state->state)
+		return false;
+
+	old_state = drm_atomic_get_old_crtc_state(crtc->state->state, crtc);
+	return old_state && old_state->active && crtc->state->active;
+}
 
 #define to_dsi_bridge(x) container_of(x, struct dsi_bridge, base)
 
@@ -294,10 +317,39 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 
 	DBG("id=%d", id);
 
+	/*
+	 * Same mode: the host is still programmed and the panel init below
+	 * is skipped. A different refresh rate is not a shadow-register
+	 * update. Power the link off and let the normal enable program the
+	 * new timing, then the panel resets onto that timing.
+	 */
+	if (to_dsi_bridge(bridge)->link_held) {
+		struct dsi_bridge *dsi_bridge = to_dsi_bridge(bridge);
+		bool dirty = dsi_bridge->timing_dirty;
+
+		dsi_bridge->link_held = false;
+		dsi_bridge->mode_switch_failed = false;
+		dsi_bridge->timing_dirty = false;
+		if (!dirty)
+			return;
+
+		if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
+			return;
+
+		dev_info(&msm_dsi->pdev->dev,
+			 "DSI refresh changed, resetting link\n");
+		msm_dsi_host_disable(host);
+		if (is_bonded_dsi && msm_dsi1)
+			msm_dsi_host_disable(msm_dsi1->host);
+		msm_dsi_phy_pll_save_state(msm_dsi->phy);
+		dsi_mgr_bridge_power_off(bridge);
+	}
+
 	/* Do nothing with the host if it is slave-DSI in case of bonded DSI */
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
 		return;
 
+	to_dsi_bridge(bridge)->mode_switch_failed = false;
 	ret = dsi_mgr_bridge_power_on(bridge);
 	if (ret) {
 		dev_err(&msm_dsi->pdev->dev, "Power on failed: %d\n", ret);
@@ -352,6 +404,19 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 	DBG("id=%d", id);
 
 	/*
+	 * Logout disables the CRTC and the greeter enables it again. Powering
+	 * the host off here resets the panel and the picture does not return.
+	 * Suspend still takes the power-off path below.
+	 */
+	if (dsi_session_hold(to_dsi_bridge(bridge))) {
+		to_dsi_bridge(bridge)->mode_switch_failed = false;
+		to_dsi_bridge(bridge)->link_held = true;
+		return;
+	}
+	to_dsi_bridge(bridge)->mode_switch_failed = false;
+	to_dsi_bridge(bridge)->link_held = false;
+
+	/*
 	 * Do nothing with the host if it is slave-DSI in case of bonded DSI.
 	 * It is safe to call dsi_mgr_phy_disable() here because a single PHY
 	 * won't be diabled until both PHYs request disable.
@@ -401,20 +466,21 @@ static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
 	struct mipi_dsi_host *host = msm_dsi->host;
 	struct drm_display_mode old_mode;
 	bool is_bonded_dsi = IS_BONDED_DSI();
-	bool seamless;
+	bool seamless, have_old;
 	int ret;
 
 	DBG("set mode: " DRM_MODE_FMT, DRM_MODE_ARG(mode));
-	to_dsi_bridge(bridge)->mode_switch_failed = false;
 
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
 		return;
 
+	have_old = !msm_dsi_host_get_display_mode(host, &old_mode);
 	seamless = msm_dsi_manager_is_seamless_mode_switch(bridge->encoder,
 							    NULL,
 							    adjusted_mode);
-	if (seamless && msm_dsi_host_get_display_mode(host, &old_mode))
+	if (seamless && !have_old)
 		seamless = false;
+	to_dsi_bridge(bridge)->timing_dirty = false;
 
 	if (seamless) {
 		ret = drm_panel_bridge_mode_switch(msm_dsi->next_bridge,
@@ -443,8 +509,17 @@ static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
 		}
 	}
 
-	if (!seamless)
+	if (!seamless) {
+		bool dirty = have_old &&
+			!drm_mode_match(&old_mode, adjusted_mode,
+					DRM_MODE_MATCH_TIMINGS);
+
+		to_dsi_bridge(bridge)->mode_switch_failed = false;
+		to_dsi_bridge(bridge)->timing_dirty = dirty;
+		if (dirty && msm_dsi->next_bridge)
+			nt36532_require_reset(drm_panel_bridge_get_panel(msm_dsi->next_bridge));
 		return;
+	}
 
 	ret = msm_dsi_host_update_timing(host, is_bonded_dsi);
 	if (ret)
@@ -463,15 +538,30 @@ static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
 	if (ret)
 		goto failed;
 
+	to_dsi_bridge(bridge)->mode_switch_failed = false;
+	/*
+	 * The CRTC stayed active, so the flush after this commit latches
+	 * the shadow timing together with the DPU. A commit that stopped
+	 * video has no such latch: apply it before the next frame starts.
+	 */
+	if (!dsi_crtc_stays_active(bridge)) {
+		msm_dsi_host_disable_timing_db(host);
+		if (is_bonded_dsi && other_dsi)
+			msm_dsi_host_disable_timing_db(other_dsi->host);
+	}
+
 	return;
 
 failed:
 	if (!seamless)
 		return;
 
+	if (msm_dsi->next_bridge)
+		nt36532_require_reset(drm_panel_bridge_get_panel(msm_dsi->next_bridge));
 	msm_dsi_host_disable_timing_db(host);
 	if (is_bonded_dsi && other_dsi)
 		msm_dsi_host_disable_timing_db(other_dsi->host);
+	to_dsi_bridge(bridge)->timing_dirty = true;
 	to_dsi_bridge(bridge)->mode_switch_failed = true;
 }
 
@@ -578,10 +668,8 @@ static int dsi_mgr_bridge_atomic_check(struct drm_bridge *bridge,
 	struct drm_crtc_state *old_crtc_state;
 
 	/*
-	 * The panel digitizer scans the pen at 120/60/30 Hz only. Keep the
-	 * mode userspace selected and program the 120 Hz porch set on the
-	 * link while the pen is near. The pixel clock stays the same, so
-	 * this is the seamless DFPS path rather than a PHY relock.
+	 * Android does not change the refresh rate when the pen is undocked.
+	 * nt36532_pen_link_mode() stays empty so this never substitutes 120 Hz.
 	 */
 	if (msm_dsi && msm_dsi->next_bridge) {
 		struct drm_panel *panel;
@@ -609,6 +697,26 @@ static int dsi_mgr_bridge_atomic_check(struct drm_bridge *bridge,
 	fixed_mode = dsi_mgr_bridge_fixed_mode(bridge, &crtc_state->mode);
 	if (IS_ERR(fixed_mode))
 		return PTR_ERR(fixed_mode);
+
+	/*
+	 * Lapis does not use the scaling cache. Program the stored mode,
+	 * whose 144/90 Hz clock keeps the 120 Hz DSI bit clock. A clock
+	 * that moves that bit clock relocks the PLL and the panel stays black.
+	 */
+	if (msm_dsi && msm_dsi->next_bridge) {
+		struct drm_panel *panel;
+		const struct drm_display_mode *link;
+		const struct drm_display_mode *requested;
+
+		requested = fixed_mode ? fixed_mode : &crtc_state->mode;
+		panel = drm_panel_bridge_get_panel(msm_dsi->next_bridge);
+		link = nt36532_link_mode(panel, requested);
+		if (link) {
+			fixed_mode = link;
+			nt36532_commit_mode(panel, link);
+		}
+	}
+
 	if (!fixed_mode)
 		return 0;
 
@@ -635,6 +743,16 @@ static enum drm_mode_status dsi_mgr_bridge_mode_valid(struct drm_bridge *bridge,
 		return MODE_BAD;
 	if (fixed_mode)
 		mode = fixed_mode;
+
+	if (msm_dsi->next_bridge) {
+		struct drm_panel *panel;
+		const struct drm_display_mode *link;
+
+		panel = drm_panel_bridge_get_panel(msm_dsi->next_bridge);
+		link = nt36532_link_mode(panel, mode);
+		if (link)
+			mode = link;
+	}
 
 	byte_clk_rate = dsi_byte_clk_get_rate(host, IS_BONDED_DSI(), mode);
 

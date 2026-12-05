@@ -14,16 +14,21 @@
 
 #include <linux/align.h>
 #include <linux/backlight.h>
+#include <linux/bits.h>
 #include <linux/delay.h>
+#include <linux/hdmi.h>
 #include <linux/device-id/of.h>
 #include <linux/devm-helpers.h>
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/suspend.h>
 #include <linux/of_graph.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 
 #include <video/mipi_display.h>
@@ -32,6 +37,7 @@
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_connector.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
@@ -55,12 +61,27 @@ struct nt36532 {
 	struct drm_dsc_config dsc;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data *supplies;
+	struct mutex lock;
+	bool prepared;
+	/* Mode last programmed into the DDIC. -1 until the first init. */
+	int programmed_index;
+	/* Mode chosen by atomic check for the commit that is about to land. */
+	int pending_index;
+	/* CRTC was disabled while the system stayed running. The link is up. */
+	bool link_held;
+	/* The following unprepare must power the panel off. */
+	bool force_reset;
+	/* DCS 0x55. Stock boot value is UI (1). */
+	u8 cabc_mode;
+	bool hdr_props;
 };
 
 struct nt36532_panel_mode {
 	const struct drm_display_mode mode;
 	u8 refresh_b2;
 	u8 refresh_b3;
+	/* Non-zero: refresh to publish. The stored clock stays the PHY clock. */
+	u16 list_refresh;
 };
 
 struct panel_info {
@@ -81,6 +102,8 @@ struct panel_info {
 
 	bool is_dual_dsi;
 	bool lock_cmd_page;
+	/* Page-0x10 register 0x90. Non-zero on lapis; the 144 page reloads DSC. */
+	u8 dsc_ctrl;
 };
 
 #define CSOT_BASE_CLOCK_KHZ \
@@ -89,13 +112,18 @@ struct panel_info {
 /*
  * Lenovo TB520FU (lapis) 2944x1840 Dual-DSI timing groups:
  * Downstream dtbo_37.dts defines one 120 Hz timing (per-DSI hfp = 139) and a
- * DFPS list. dsi_display.c (CONFIG_ARCH_LAPIS) then overrides 144/90 Hz to
+ * DFPS list (0x90 is 144). dsi_display.c (CONFIG_ARCH_LAPIS) then sets
  * combined h_front_porch = 74 (per-DSI hfp = 37) without changing the DSI
- * bit clock (dsi0 VCO stays ~1.13 GHz). A separate 144 Hz pixel clock forces
- * a PHY relock and the panel stays black. Keep one clock for all 5 rates.
+ * bit clock (dsi0 VCO stays ~1.13 GHz). Keeping the 120 Hz DRM clock while
+ * shrinking HFP drops that bit clock to ~1.00 GHz, and the 0x80 page then
+ * draws a line at each DSC slice. LAPIS_CLOCK_144_KHZ is the short-porch
+ * clock whose compressed pclk matches the 120 Hz pclk, so the PLL does not
+ * move and the frame is actually 144 Hz.
  */
 #define LAPIS_CLOCK_KHZ \
 	((1472 + 139 + 16 + 64) * 2 * (1840 + 26 + 2 + 182) * 120 / 1000)
+#define LAPIS_CLOCK_144_KHZ \
+	(((1472 + 37 + 16 + 64) * 2 * (1840 + 26 + 2 + 182) * 144 + 500) / 1000)
 
 static const struct regulator_bulk_data csot_supplies[] = {
 	{ .supply = "vddio" }, /* 1.8 V */
@@ -111,6 +139,17 @@ static inline struct nt36532 *to_nt36532(struct drm_panel *panel)
 {
 	return container_of(panel, struct nt36532, panel);
 }
+
+/* Userspace turning the CRTC off is not suspend. Keep the link up. */
+static bool nt36532_session_hold(struct nt36532 *ctx)
+{
+	return !ctx->force_reset &&
+	       READ_ONCE(pm_suspend_target_state) == PM_SUSPEND_ON;
+}
+
+static unsigned int nt36532_get_current_mode(struct nt36532 *ctx);
+static int nt36532_write_refresh(struct nt36532 *ctx, int old_index,
+				 int new_index);
 
 static inline struct mipi_dsi_device *to_primary_dsi(struct nt36532 *ctx)
 {
@@ -146,15 +185,136 @@ static void lapis_reset(struct nt36532 *ctx)
 	usleep_range(10000, 10100);
 }
 
+static struct nt36532 *nt36532_cabc_ctx;
+
+static int nt36532_apply_cabc(struct nt36532 *ctx)
+{
+	struct mipi_dsi_device *dsi = to_primary_dsi(ctx);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+	u8 mode = ctx->cabc_mode;
+
+	/*
+	 * Stock qcom,mdss-dsi-cabc-mode-*-commands, sent in LP mode.
+	 * 0 off, 1 UI, 2 still, 3 moving. The page stays 0x10.
+	 */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xaa);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x55);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x99);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE, mode);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x55);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xaa);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
+
+	return dsi_ctx.accum_err;
+}
+
+static ssize_t cabc_mode_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct nt36532 *ctx = nt36532_cabc_ctx;
+	ssize_t len;
+
+	if (!ctx)
+		return -ENODEV;
+	mutex_lock(&ctx->lock);
+	len = sysfs_emit(buf, "%u\n", ctx->cabc_mode);
+	mutex_unlock(&ctx->lock);
+	return len;
+}
+
+static ssize_t cabc_mode_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct nt36532 *ctx = nt36532_cabc_ctx;
+	unsigned int mode;
+	int ret = 0;
+
+	if (!ctx)
+		return -ENODEV;
+	ret = kstrtouint(buf, 0, &mode);
+	if (ret)
+		return ret;
+	if (mode > 3)
+		return -EINVAL;
+
+	mutex_lock(&ctx->lock);
+	if (mode != ctx->cabc_mode) {
+		u8 previous = ctx->cabc_mode;
+
+		ctx->cabc_mode = mode;
+		if (ctx->prepared)
+			ret = nt36532_apply_cabc(ctx);
+		if (ret)
+			ctx->cabc_mode = previous;
+	}
+	mutex_unlock(&ctx->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(cabc_mode);
+
+static void nt36532_cabc_remove(void *data)
+{
+	struct nt36532 *ctx = data;
+
+	if (ctx->backlight)
+		device_remove_file(&ctx->backlight->dev, &dev_attr_cabc_mode);
+	if (nt36532_cabc_ctx == ctx)
+		nt36532_cabc_ctx = NULL;
+}
+
 static int nt36532_prepare(struct drm_panel *panel)
 {
 	struct nt36532 *ctx = to_nt36532(panel);
 	unsigned int nsupplies = ctx->panel_info->num_supplies;
-	int ret;
+	bool supplies_on = false;
+	int index, ret;
+
+	if (ctx->link_held) {
+		struct mipi_dsi_multi_context dsi_ctx = {
+			.dsi = to_primary_dsi(ctx),
+		};
+
+		ctx->link_held = false;
+		index = ctx->pending_index;
+		if (index < 0)
+			index = nt36532_get_current_mode(ctx);
+		/*
+		 * Same page as the mode that is already up. Display-on
+		 * brings the panel back if the video gap made it blank
+		 * itself. A different page falls through to a real reset.
+		 * The supplies are already on from the held link.
+		 */
+		if (!ctx->force_reset && index == ctx->programmed_index) {
+			if (ctx->panel_info->lock_cmd_page) {
+				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
+				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
+				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xaa);
+				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x55);
+				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x99);
+			}
+			mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+			if (ctx->panel_info->lock_cmd_page) {
+				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x55);
+				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xaa);
+				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
+			}
+			return 0;
+		}
+		supplies_on = true;
+	}
+
+	ctx->force_reset = false;
 
 	ret = backlight_disable(ctx->backlight);
 	if (ret)
 		return ret;
+
+	if (supplies_on)
+		regulator_bulk_disable(nsupplies, ctx->supplies);
 
 	ret = regulator_bulk_enable(nsupplies, ctx->supplies);
 	if (ret < 0)
@@ -162,7 +322,15 @@ static int nt36532_prepare(struct drm_panel *panel)
 
 	ctx->panel_info->reset(ctx);
 
+	mutex_lock(&ctx->lock);
 	ret = ctx->panel_info->init_sequence(ctx);
+	if (!ret) {
+		ctx->prepared = true;
+		ctx->programmed_index = ctx->pending_index >= 0 ?
+					ctx->pending_index :
+					nt36532_get_current_mode(ctx);
+	}
+	mutex_unlock(&ctx->lock);
 	if (ret < 0) {
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 		regulator_bulk_disable(nsupplies, ctx->supplies);
@@ -230,6 +398,12 @@ static int nt36532_disable(struct drm_panel *panel)
 	struct nt36532 *ctx = to_nt36532(panel);
 	int ret;
 
+	/* Logout disables the CRTC. Leave the backlight on; the greeter
+	 * reuses this link instead of powering the panel down.
+	 */
+	if (nt36532_session_hold(ctx))
+		return 0;
+
 	WRITE_ONCE(ctx->backlight_pending, false);
 	if (ctx->backlight_crtc)
 		wake_up_all(drm_crtc_vblank_waitqueue(ctx->backlight_crtc));
@@ -278,7 +452,17 @@ static int nt36532_unprepare(struct drm_panel *panel)
 	struct device *dev = &ctx->dsi[0]->dev;
 	int ret;
 
+	if (nt36532_session_hold(ctx)) {
+		ctx->link_held = true;
+		return 0;
+	}
+
+	ctx->force_reset = false;
+	ctx->link_held = false;
+	mutex_lock(&ctx->lock);
+	ctx->prepared = false;
 	ret = nt36532_off(ctx);
+	mutex_unlock(&ctx->lock);
 	if (ret < 0)
 		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
 
@@ -286,6 +470,163 @@ static int nt36532_unprepare(struct drm_panel *panel)
 	regulator_bulk_disable(ctx->panel_info->num_supplies, ctx->supplies);
 
 	return 0;
+}
+
+/*
+ * Stock ZUI marks both the Tianma and BOE NT36532 nodes HDR-capable:
+ *   qcom,mdss-dsi-panel-peak-brightness = <0x401640>  (419.8 cd/m2)
+ *   qcom,mdss-dsi-panel-blackness-level = <0xc9e>     (0.323 cd/m2)
+ *   qcom,mdss-dsi-panel-hdr-color-primaries, units of 1/50000:
+ *     white 0.290,0.310  red 0.640,0.340  green 0.310,0.600  blue 0.160,0.060
+ * There is no panel DCS "enter HDR" command. The link stays 10-bit DSC.
+ * CTA coded value 98 is 50*2^(98/32) = 417.7 cd/m2, and min value 71 is
+ * 417.7*((71/255)^2)/100 = 0.324 cd/m2. Max frame-average is not in the
+ * DT; coded value 64 is 200 cd/m2. Primaries are near sRGB/BT.709.
+ */
+static void lapis_edid_checksum(u8 *block)
+{
+	u8 sum = 0;
+	int i;
+
+	for (i = 0; i < EDID_LENGTH - 1; i++)
+		sum += block[i];
+	block[EDID_LENGTH - 1] = -sum;
+}
+
+static void lapis_build_edid(u8 *edid)
+{
+	static const u8 header[8] = {
+		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00
+	};
+	/* white, red, green, blue, in CTA 1/50000 units. */
+	static const u16 primaries[8] = {
+		0x38a4, 0x3c8c, 0x7d00, 0x4268,
+		0x3c8c, 0x7530, 0x1f40, 0x0bb8,
+	};
+	static const char name[13] = "Yoga Tab Plus";
+	u16 wx, wy, rx, ry, gx, gy, bx, by;
+	u8 *cta;
+	int i;
+
+	memset(edid, 0, EDID_LENGTH * 2);
+	memcpy(edid, header, sizeof(header));
+	/* Manufacturer LNV (A=1), product 0x520f (TB520FU). */
+	edid[8] = 0x31;
+	edid[9] = 0xd6;
+	edid[10] = 0x0f;
+	edid[11] = 0x52;
+	edid[16] = 1;
+	edid[17] = 2025 - 1990;
+	edid[18] = 1;
+	edid[19] = 4;
+	edid[20] = DRM_EDID_INPUT_DIGITAL | DRM_EDID_DIGITAL_DEPTH_10;
+	edid[21] = 27;
+	edid[22] = 17;
+	edid[23] = 120; /* gamma 2.2 */
+	edid[24] = 0;
+
+	wx = DIV_ROUND_CLOSEST((u32)primaries[0] * 1024, 50000);
+	wy = DIV_ROUND_CLOSEST((u32)primaries[1] * 1024, 50000);
+	rx = DIV_ROUND_CLOSEST((u32)primaries[2] * 1024, 50000);
+	ry = DIV_ROUND_CLOSEST((u32)primaries[3] * 1024, 50000);
+	gx = DIV_ROUND_CLOSEST((u32)primaries[4] * 1024, 50000);
+	gy = DIV_ROUND_CLOSEST((u32)primaries[5] * 1024, 50000);
+	bx = DIV_ROUND_CLOSEST((u32)primaries[6] * 1024, 50000);
+	by = DIV_ROUND_CLOSEST((u32)primaries[7] * 1024, 50000);
+	edid[25] = ((rx & 3) << 6) | ((ry & 3) << 4) |
+		   ((gx & 3) << 2) | (gy & 3);
+	edid[26] = ((bx & 3) << 6) | ((by & 3) << 4) |
+		   ((wx & 3) << 2) | (wy & 3);
+	edid[27] = rx >> 2;
+	edid[28] = ry >> 2;
+	edid[29] = gx >> 2;
+	edid[30] = gy >> 2;
+	edid[31] = bx >> 2;
+	edid[32] = by >> 2;
+	edid[33] = wx >> 2;
+	edid[34] = wy >> 2;
+
+	for (i = 38; i < 54; i += 2) {
+		edid[i] = 0x01;
+		edid[i + 1] = 0x01;
+	}
+
+	edid[57] = 0xfc;
+	memcpy(&edid[59], name, sizeof(name));
+	edid[75] = 0x10;
+	edid[93] = 0x10;
+	edid[111] = 0x10;
+	edid[126] = 1;
+	lapis_edid_checksum(edid);
+
+	cta = edid + EDID_LENGTH;
+	cta[0] = 0x02;
+	cta[1] = 0x03;
+	cta[2] = 15;
+	cta[3] = 0;
+	/*
+	 * Colorimetry data block, extended tag 0x05. Bit 7 is BT.2020 RGB.
+	 * Mutter offers the HDR switch only when the EDID claims BT.2020 and
+	 * the connector lists the BT2020_RGB colorspace.
+	 */
+	cta[4] = 0xe3;
+	cta[5] = 0x05;
+	cta[6] = BIT(7);
+	cta[7] = 0x00;
+	cta[8] = 0xe6;
+	cta[9] = 0x06;
+	cta[10] = BIT(HDMI_EOTF_TRADITIONAL_GAMMA_SDR) |
+		  BIT(HDMI_EOTF_SMPTE_ST2084);
+	cta[11] = BIT(HDMI_STATIC_METADATA_TYPE1);
+	cta[12] = 98;
+	cta[13] = 64;
+	cta[14] = 71;
+	lapis_edid_checksum(cta);
+}
+
+static void lapis_publish_hdr(struct nt36532 *ctx, struct drm_connector *connector)
+{
+	struct drm_device *dev = connector->dev;
+	const struct drm_edid *drm_edid;
+	u8 raw[EDID_LENGTH * 2];
+	u32 bpc = connector->display_info.bpc;
+	unsigned int width_mm = connector->display_info.width_mm;
+	unsigned int height_mm = connector->display_info.height_mm;
+
+	if (ctx->dsc.bits_per_component < 10)
+		return;
+
+	lapis_build_edid(raw);
+	drm_edid = drm_edid_alloc(raw, sizeof(raw));
+	if (!drm_edid)
+		return;
+
+	if (!drm_edid_valid(drm_edid)) {
+		dev_warn(dev->dev, "lapis HDR EDID failed validation\n");
+		drm_edid_free(drm_edid);
+		return;
+	}
+
+	drm_edid_connector_update(connector, drm_edid);
+	drm_edid_free(drm_edid);
+
+	/* The EDID stores centimetres. Keep the panel's millimetre size. */
+	connector->display_info.bpc = bpc;
+	connector->display_info.width_mm = width_mm;
+	connector->display_info.height_mm = height_mm;
+
+	if (ctx->hdr_props || !connector->state ||
+	    !dev->mode_config.hdr_output_metadata_property)
+		return;
+
+	drm_connector_attach_hdr_output_metadata_property(connector);
+	drm_connector_attach_max_bpc_property(connector, 8, bpc);
+	if (!drm_mode_create_dp_colorspace_property(connector,
+						    BIT(DRM_MODE_COLORIMETRY_BT2020_RGB)))
+		drm_connector_attach_colorspace_property(connector);
+	ctx->hdr_props = true;
+	dev_info(dev->dev,
+		 "NT36532 HDR: 418 cd/m2 peak, 0.32 cd/m2 black, PQ + SDR gamma\n");
 }
 
 static int nt36532_get_modes(struct drm_panel *panel,
@@ -309,6 +650,17 @@ static int nt36532_get_modes(struct drm_panel *panel,
 		if (!i)
 			mode->type |= DRM_MODE_TYPE_PREFERRED;
 
+		/*
+		 * The stored 144 clock already rounds to 144. Keep the
+		 * explicit rate so the mode name does not follow a porch tweak.
+		 */
+		if (panel_info->modes[i].list_refresh) {
+			u16 hz = panel_info->modes[i].list_refresh;
+
+			mode->clock = DIV_ROUND_CLOSEST_ULL((u64)hz * mode->htotal *
+							    mode->vtotal, 1000);
+		}
+
 		drm_mode_set_name(mode);
 		drm_mode_probed_add(connector, mode);
 		count++;
@@ -317,6 +669,8 @@ static int nt36532_get_modes(struct drm_panel *panel,
 	connector->display_info.bpc = ctx->dsc.bits_per_component;
 	connector->display_info.width_mm = panel_info->modes[0].mode.width_mm;
 	connector->display_info.height_mm = panel_info->modes[0].mode.height_mm;
+
+	lapis_publish_hdr(ctx, connector);
 
 	return count;
 }
@@ -327,8 +681,9 @@ static int nt36532_find_mode(struct nt36532 *ctx,
 	unsigned int i;
 
 	for (i = 0; i < ctx->panel_info->num_modes; i++) {
+		/* Clock is the PHY rate in the table and 144 in the mode list. */
 		if (drm_mode_match(mode, &ctx->panel_info->modes[i].mode,
-				   DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK))
+				   DRM_MODE_MATCH_TIMINGS))
 			return i;
 	}
 
@@ -364,16 +719,17 @@ static bool nt36532_mode_switch_is_seamless(
 		return false;
 
 	/*
-	 * Same DSI bit clock is enough for DFPS. Lapis 144/90 Hz also change
-	 * HFP (stock DSI_DFPS_IMMEDIATE_HFP); CSOT stays VFP-only.
+	 * Same DSI bit clock is a porch change the host can do without a
+	 * PLL relock. 120 and 144 Hz do not share a DRM clock: that switch
+	 * is a full panel init, not a command written into the old porch.
 	 */
 	return old_mode->clock == new_mode->clock;
 }
 
 static bool nt36532_mode_allows_pen(const struct nt36532_panel_mode *mode)
 {
-	/* 0x91 is the 120/60/30 Hz page. 144/90 Hz use 0x80 or 0x00 and
-	 * the controller then never starts pen scanning.
+	/* 0x91 is the 120/60/30 Hz page. 144/90 use 0x80 and need the
+	 * pen gate (page 0x27 register 0x78 = 0x80) instead.
 	 */
 	return mode->refresh_b2 == 0x91;
 }
@@ -400,11 +756,71 @@ static int nt36532_pen_rate_index(struct nt36532 *ctx)
 	return best;
 }
 
-static int nt36532_write_refresh(struct nt36532 *ctx, int index)
+static void nt36532_write_dsc(struct nt36532 *ctx,
+			     struct mipi_dsi_multi_context *dsi_ctx)
+{
+	struct drm_dsc_picture_parameter_set pps;
+
+	mipi_dsi_dcs_write_var_seq_multi(dsi_ctx, 0x90, ctx->panel_info->dsc_ctrl);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x91,
+				     0xab, 0x28, 0x00, 0x14, 0xf2, 0x00, 0x02,
+				     0xce, 0x01, 0xb0, 0x00, 0x0a, 0x06, 0x51,
+				     0x03, 0xc0);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x92, 0x11, 0x00);
+	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+	mipi_dsi_picture_parameter_set_multi(dsi_ctx, &pps);
+	mipi_dsi_compression_mode_ext_multi(dsi_ctx, true,
+					    MIPI_DSI_COMPRESSION_DSC, 0);
+	/*
+	 * Stock pen-enable-touch. The 144 Hz page leaves the touch block
+	 * returning 0xfd until page 0x27 register 0x78 is 0x80. 0x00 is the
+	 * off command and drops the digitizer.
+	 */
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x27);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x78, 0x80);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x10);
+}
+
+/*
+ * Stock pen-enable-touch. Sleep-out and display-on clear the gate written
+ * during DSC setup, so this runs once the panel is on. 0x00 is the off
+ * value and is not part of this command. fb is the BOE blob; Tianma omits it.
+ */
+static void nt36532_pen_enable_touch(struct mipi_dsi_multi_context *dsi_ctx,
+				     bool fb)
+{
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x10);
+	if (fb)
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf0, 0xaa);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf1, 0x55);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf2, 0x99);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x27);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x78, 0x80);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x10);
+	if (fb) {
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x10);
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
+	}
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf0, 0x55);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf1, 0xaa);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf2, 0x66);
+}
+
+static int nt36532_write_refresh(struct nt36532 *ctx, int old_index,
+				 int new_index)
 {
 	struct mipi_dsi_device *dsi = to_primary_dsi(ctx);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
-	const struct nt36532_panel_mode *mode = &ctx->panel_info->modes[index];
+	const struct nt36532_panel_mode *mode;
+	bool same_page;
+
+	if (new_index < 0 || new_index >= ctx->panel_info->num_modes)
+		return -EINVAL;
+
+	mode = &ctx->panel_info->modes[new_index];
+	same_page = old_index >= 0 &&
+		    ctx->panel_info->modes[old_index].refresh_b2 == mode->refresh_b2;
 
 	if (ctx->panel_info->lock_cmd_page) {
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
@@ -414,14 +830,35 @@ static int nt36532_write_refresh(struct nt36532 *ctx, int index)
 	}
 
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb2, mode->refresh_b2);
-	mipi_dsi_msleep(&dsi_ctx, 64);
+	/*
+	 * VFP switches stay on one page and the panel wants the gap before
+	 * 0xb3. An HFP page change must not sit on the previous porch, so
+	 * 0xb3 follows immediately and the host latches the new porch after.
+	 */
+	if (same_page)
+		mipi_dsi_msleep(&dsi_ctx, 64);
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb3, mode->refresh_b3);
+
+	/*
+	 * 144/90 leave the touch block idle until 0x78 is 0x80. Do not send
+	 * that, or a new PPS, while selecting the 120 page: the pen switch
+	 * is live video and the extra commands blank the panel. 0x00 is the
+	 * touch-off value and must not be sent.
+	 */
+	if (ctx->panel_info->dsc_ctrl && !nt36532_mode_allows_pen(mode)) {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x27);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x78, 0x80);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
+	}
 
 	if (ctx->panel_info->lock_cmd_page) {
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x55);
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xaa);
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
 	}
+
+	if (!dsi_ctx.accum_err)
+		ctx->programmed_index = new_index;
 
 	return dsi_ctx.accum_err;
 }
@@ -536,7 +973,12 @@ static int nt36532_mode_switch(struct drm_panel *panel,
 	if (old_index == new_index)
 		return 0;
 
-	return nt36532_write_refresh(ctx, new_index);
+	if (nt36532_write_refresh(ctx, old_index, new_index)) {
+		ctx->force_reset = true;
+		return -EIO;
+	}
+
+	return 0;
 }
 
 static const struct drm_panel_funcs nt36532_panel_funcs = {
@@ -553,50 +995,62 @@ const struct drm_display_mode *
 nt36532_pen_link_mode(struct drm_panel *panel,
 		      const struct drm_display_mode *requested)
 {
+	/* Android keeps the selected refresh rate when the pen is undocked.
+	 * The 144 Hz page arms the pen with register 0x78 = 0x80.
+	 */
+	return NULL;
+}
+
+const struct drm_display_mode *
+nt36532_link_mode(struct drm_panel *panel,
+		  const struct drm_display_mode *requested)
+{
 	struct nt36532 *ctx;
-	const struct drm_display_mode *pen_mode;
-	int requested_index, pen_index;
+	int index;
 
 	if (!panel || panel->funcs != &nt36532_panel_funcs || !requested)
 		return NULL;
-	if (!READ_ONCE(to_nt36532(panel)->pen_present))
-		return NULL;
 
 	ctx = to_nt36532(panel);
-	requested_index = nt36532_find_mode(ctx, requested);
-	if (requested_index < 0 ||
-	    nt36532_mode_allows_pen(&ctx->panel_info->modes[requested_index]))
+	index = nt36532_find_mode(ctx, requested);
+	if (index < 0)
 		return NULL;
 
-	pen_index = nt36532_pen_rate_index(ctx);
-	if (pen_index < 0)
-		return NULL;
-
-	pen_mode = &ctx->panel_info->modes[pen_index].mode;
-	/* A different pixel clock relocks the PHY and blanks this panel. */
-	if (pen_mode->clock != requested->clock)
-		return NULL;
-
-	return pen_mode;
+	return &ctx->panel_info->modes[index].mode;
 }
+EXPORT_SYMBOL_GPL(nt36532_link_mode);
 EXPORT_SYMBOL_GPL(nt36532_pen_link_mode);
 
-void nt36532_pen_set_present(struct drm_panel *panel, bool present)
+void nt36532_commit_mode(struct drm_panel *panel,
+			 const struct drm_display_mode *mode)
 {
 	struct nt36532 *ctx;
+	int index;
 
-	if (!panel || panel->funcs != &nt36532_panel_funcs)
+	if (!panel || panel->funcs != &nt36532_panel_funcs || !mode)
 		return;
 
 	ctx = to_nt36532(panel);
-	WRITE_ONCE(ctx->pen_present, present);
-	/* Leave is delayed so a short gap between detect and enter does not
-	 * bounce the link back to 144 Hz.
-	 */
-	mod_delayed_work(system_wq, &ctx->pen_work,
-			 present ? 0 : msecs_to_jiffies(400));
+	index = nt36532_find_mode(ctx, mode);
+	if (index >= 0)
+		ctx->pending_index = index;
+}
+EXPORT_SYMBOL_GPL(nt36532_commit_mode);
+
+void nt36532_pen_set_present(struct drm_panel *panel, bool present)
+{
+	/* Undocking the pen must not change the refresh rate. */
 }
 EXPORT_SYMBOL_GPL(nt36532_pen_set_present);
+
+void nt36532_require_reset(struct drm_panel *panel)
+{
+	if (!panel || panel->funcs != &nt36532_panel_funcs)
+		return;
+
+	to_nt36532(panel)->force_reset = true;
+}
+EXPORT_SYMBOL_GPL(nt36532_require_reset);
 
 static int csot_init_sequence(struct nt36532 *ctx)
 {
@@ -606,7 +1060,8 @@ static int csot_init_sequence(struct nt36532 *ctx)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 	unsigned int mode_index;
 
-	mode_index = nt36532_get_current_mode(ctx);
+	mode_index = ctx->pending_index >= 0 ?
+		     ctx->pending_index : nt36532_get_current_mode(ctx);
 	mode = &ctx->panel_info->modes[mode_index];
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x22);
@@ -727,7 +1182,8 @@ static int csot_init_sequence(struct nt36532 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
 				     0x2c);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE, 0x01);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE,
+					 ctx->cabc_mode);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0x02);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3b,
 				     0x03, 0xd2, 0x1a, 0x04, 0x04, 0x00);
@@ -757,11 +1213,11 @@ static int lapis_tianma_init_sequence(struct nt36532 *ctx)
 {
 	struct mipi_dsi_device *dsi = to_primary_dsi(ctx);
 	const struct nt36532_panel_mode *mode;
-	struct drm_dsc_picture_parameter_set pps;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 	unsigned int mode_index;
 
-	mode_index = nt36532_get_current_mode(ctx);
+	mode_index = ctx->pending_index >= 0 ?
+		     ctx->pending_index : nt36532_get_current_mode(ctx);
 	mode = &ctx->panel_info->modes[mode_index];
 
 	/* Unlock extended register pages */
@@ -882,7 +1338,8 @@ static int lapis_tianma_init_sequence(struct nt36532 *ctx)
 				     0x07, 0xff);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
 				     0x2c);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE, 0x01);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE,
+					 ctx->cabc_mode);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x81,
 				     0x02, 0x02, 0x22, 0x00, 0x2a, 0x40, 0x2a,
 				     0xbe, 0x3a, 0xfc, 0x3a, 0xfa, 0x3a, 0xf8,
@@ -891,21 +1348,10 @@ static int lapis_tianma_init_sequence(struct nt36532 *ctx)
 				     0x3b, 0x78, 0x3b, 0xb6, 0x4b, 0xb6, 0x4b,
 				     0xf4, 0x4b, 0xf4, 0x6c, 0x34, 0x84, 0x74);
 
-	/* DSC 1.1 (10bpc -> 8bpp, slice 736x20, 2 slices/pkt). */
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x90, 0x83);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x91,
-				     0xab, 0x28, 0x00, 0x14, 0xf2, 0x00, 0x02,
-				     0xce, 0x01, 0xb0, 0x00, 0x0a, 0x06, 0x51,
-				     0x03, 0xc0);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x92, 0x11, 0x00);
-	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
-	mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
-					    MIPI_DSI_COMPRESSION_DSC, 0);
-
-	/* Apply active refresh rate registers (0x80/0x00 for 144/90Hz, 0x91/0x40 for 120/60/30Hz) */
+	/* Rate page first. It reloads the decoder, so DSC follows it. */
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb2, mode->refresh_b2);
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb3, mode->refresh_b3);
+	nt36532_write_dsc(ctx, &dsi_ctx);
 
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 105);
@@ -913,12 +1359,16 @@ static int lapis_tianma_init_sequence(struct nt36532 *ctx)
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 40);
 
-	/* Relock extended register pages */
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x55);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xaa);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
+	if (!nt36532_mode_allows_pen(mode)) {
+		nt36532_pen_enable_touch(&dsi_ctx, false);
+	} else {
+		/* Relock extended register pages */
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x55);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xaa);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
+	}
 
 	return dsi_ctx.accum_err;
 }
@@ -931,11 +1381,11 @@ static int lapis_boe_init_sequence(struct nt36532 *ctx)
 {
 	struct mipi_dsi_device *dsi = to_primary_dsi(ctx);
 	const struct nt36532_panel_mode *mode;
-	struct drm_dsc_picture_parameter_set pps;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 	unsigned int mode_index;
 
-	mode_index = nt36532_get_current_mode(ctx);
+	mode_index = ctx->pending_index >= 0 ?
+		     ctx->pending_index : nt36532_get_current_mode(ctx);
 	mode = &ctx->panel_info->modes[mode_index];
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
@@ -1037,21 +1487,12 @@ static int lapis_boe_init_sequence(struct nt36532 *ctx)
 				     0x07, 0xff);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
 				     0x2c);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE, 0x01);
-
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x90, 0x03);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x91,
-				     0xab, 0x28, 0x00, 0x14, 0xf2, 0x00, 0x02,
-				     0xce, 0x01, 0xb0, 0x00, 0x0a, 0x06, 0x51,
-				     0x03, 0xc0);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x92, 0x11, 0x00);
-	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
-	mipi_dsi_compression_mode_ext_multi(&dsi_ctx, true,
-					    MIPI_DSI_COMPRESSION_DSC, 0);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_POWER_SAVE,
+					 ctx->cabc_mode);
 
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb2, mode->refresh_b2);
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb3, mode->refresh_b3);
+	nt36532_write_dsc(ctx, &dsi_ctx);
 
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 105);
@@ -1059,11 +1500,15 @@ static int lapis_boe_init_sequence(struct nt36532 *ctx)
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 40);
 
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x55);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xaa);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
+	if (!nt36532_mode_allows_pen(mode)) {
+		nt36532_pen_enable_touch(&dsi_ctx, true);
+	} else {
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x55);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xaa);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
+	}
 
 	return dsi_ctx.accum_err;
 }
@@ -1088,6 +1533,9 @@ static int lapis_boe_init_sequence(struct nt36532 *ctx)
 	}
 
 #define LAPIS_DISPLAY_MODE(_clock, _hfront, _vfront, _b2, _b3) \
+	LAPIS_DISPLAY_MODE_HZ(_clock, _hfront, _vfront, _b2, _b3, 0)
+
+#define LAPIS_DISPLAY_MODE_HZ(_clock, _hfront, _vfront, _b2, _b3, _hz) \
 	{ \
 		.mode = { \
 			.clock = (_clock), \
@@ -1104,6 +1552,7 @@ static int lapis_boe_init_sequence(struct nt36532 *ctx)
 		}, \
 		.refresh_b2 = (_b2), \
 		.refresh_b3 = (_b3), \
+		.list_refresh = (_hz), \
 	}
 
 static const struct nt36532_panel_mode csot_modes[] = {
@@ -1116,18 +1565,17 @@ static const struct nt36532_panel_mode csot_modes[] = {
 };
 
 /*
- * 120 Hz is listed first as the preferred desktop mode. 144/90 Hz keep the
- * same pixel clock as 120 Hz (stock DFPS) and only change HFP/VFP plus the
- * NT36532 0xb2/0xb3 rate page. DRM then reports ~128 Hz / ~80 Hz for those
- * two modes; a true 144 Hz pixel clock blacks the panel.
+ * 120 Hz is first and preferred. 144/90 Hz use the short HFP and the DRM
+ * clock whose compressed pclk matches 120 Hz, so the PLL does not move.
+ * 60/30 Hz only stretch VFP and stay on LAPIS_CLOCK_KHZ.
  */
 static const struct nt36532_panel_mode lapis_modes[] = {
 	/* 120 Hz */
 	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 139, 26, 0x91, 0x40),
-	/* 144 Hz panel mode (HFP DFPS, ~128 Hz DSI) */
-	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 37, 26, 0x80, 0x00),
-	/* 90 Hz panel mode (HFP+VFP DFPS, ~80 Hz DSI) */
-	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 37, 1256, 0x80, 0x00),
+	/* 144 Hz panel page. Same bit clock as 120 Hz, shorter line. */
+	LAPIS_DISPLAY_MODE_HZ(LAPIS_CLOCK_144_KHZ, 37, 26, 0x80, 0x00, 144),
+	/* 90 Hz panel mode. Same bit clock, short HFP, long VFP. */
+	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_144_KHZ, 37, 1256, 0x80, 0x00),
 	/* 60 Hz */
 	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 139, 2076, 0x91, 0x40),
 	/* 30 Hz */
@@ -1185,6 +1633,11 @@ static int nt36532_probe(struct mipi_dsi_device *dsi)
 				   DRM_MODE_CONNECTOR_DSI);
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
+	ctx->programmed_index = -1;
+	ctx->pending_index = -1;
+
+	mutex_init(&ctx->lock);
+	ctx->cabc_mode = 1;
 
 	ctx->panel_info = of_device_get_match_data(dev);
 	if (!ctx->panel_info)
@@ -1258,6 +1711,16 @@ static int nt36532_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to disable backlight\n");
 
+	if (panel_info->lock_cmd_page && ctx->backlight) {
+		ret = device_create_file(&ctx->backlight->dev, &dev_attr_cabc_mode);
+		if (ret)
+			return dev_err_probe(dev, ret, "cabc_mode\n");
+		nt36532_cabc_ctx = ctx;
+		ret = devm_add_action_or_reset(dev, nt36532_cabc_remove, ctx);
+		if (ret)
+			return ret;
+	}
+
 	ret = devm_work_autocancel(dev, &ctx->backlight_work,
 				  nt36532_backlight_work);
 	if (ret)
@@ -1327,6 +1790,7 @@ static const struct panel_info lapis_tianma_panel_info = {
 	.init_sequence = lapis_tianma_init_sequence,
 	.is_dual_dsi = true,
 	.lock_cmd_page = true,
+	.dsc_ctrl = 0x83,
 };
 
 static const struct panel_info lapis_boe_panel_info = {
@@ -1346,6 +1810,7 @@ static const struct panel_info lapis_boe_panel_info = {
 	.init_sequence = lapis_boe_init_sequence,
 	.is_dual_dsi = true,
 	.lock_cmd_page = true,
+	.dsc_ctrl = 0x03,
 };
 
 static const struct panel_info *nt36532_lapis_from_id_gpio(struct device *dev)
