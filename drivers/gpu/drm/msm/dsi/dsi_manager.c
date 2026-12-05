@@ -319,13 +319,15 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 
 	/*
 	 * Same mode: the host is still programmed and the panel init below
-	 * is skipped. A different refresh rate is not a shadow-register
-	 * update. Power the link off and let the normal enable program the
-	 * new timing, then the panel resets onto that timing.
+	 * is skipped. A different refresh on lapis keeps the same bit
+	 * clock. Powering the PHY off here is what leaves the glass black,
+	 * so rewrite the timing registers and let the panel reinit in
+	 * place. A bit-clock change still takes the power cycle below.
 	 */
 	if (to_dsi_bridge(bridge)->link_held) {
 		struct dsi_bridge *dsi_bridge = to_dsi_bridge(bridge);
 		bool dirty = dsi_bridge->timing_dirty;
+		bool phy_stays;
 
 		dsi_bridge->link_held = false;
 		dsi_bridge->mode_switch_failed = false;
@@ -335,6 +337,34 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 
 		if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
 			return;
+
+		phy_stays = msm_dsi_host_byte_clk_matches_mode(host,
+							       is_bonded_dsi);
+		if (phy_stays && is_bonded_dsi && msm_dsi1 &&
+		    !msm_dsi_host_byte_clk_matches_mode(msm_dsi1->host, true))
+			phy_stays = false;
+
+		if (phy_stays) {
+			dev_info(&msm_dsi->pdev->dev,
+				 "DSI refresh changed, reprogramming timing\n");
+			msm_dsi_host_disable(host);
+			if (is_bonded_dsi && msm_dsi1)
+				msm_dsi_host_disable(msm_dsi1->host);
+
+			ret = msm_dsi_host_reprogram(host, is_bonded_dsi,
+						     msm_dsi->phy);
+			if (!ret && is_bonded_dsi && msm_dsi1)
+				ret = msm_dsi_host_reprogram(msm_dsi1->host,
+							     true, msm_dsi1->phy);
+			if (ret)
+				dev_err(&msm_dsi->pdev->dev,
+					"DSI timing reprogram failed: %d\n", ret);
+
+			msm_dsi_host_enable(host);
+			if (is_bonded_dsi && msm_dsi1)
+				msm_dsi_host_enable(msm_dsi1->host);
+			return;
+		}
 
 		dev_info(&msm_dsi->pdev->dev,
 			 "DSI refresh changed, resetting link\n");

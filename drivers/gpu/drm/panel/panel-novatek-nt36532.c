@@ -270,7 +270,6 @@ static int nt36532_prepare(struct drm_panel *panel)
 {
 	struct nt36532 *ctx = to_nt36532(panel);
 	unsigned int nsupplies = ctx->panel_info->num_supplies;
-	bool supplies_on = false;
 	int index, ret;
 
 	if (ctx->link_held) {
@@ -285,8 +284,7 @@ static int nt36532_prepare(struct drm_panel *panel)
 		/*
 		 * Same page as the mode that is already up. Display-on
 		 * brings the panel back if the video gap made it blank
-		 * itself. A different page falls through to a real reset.
-		 * The supplies are already on from the held link.
+		 * itself. A different page resets in place below.
 		 */
 		if (!ctx->force_reset && index == ctx->programmed_index) {
 			if (ctx->panel_info->lock_cmd_page) {
@@ -304,7 +302,26 @@ static int nt36532_prepare(struct drm_panel *panel)
 			}
 			return 0;
 		}
-		supplies_on = true;
+
+		/*
+		 * The other refresh page. The host kept the PHY. Reset the
+		 * panel and run that page's init. Dropping the supplies or
+		 * the backlight here is the logout black screen.
+		 */
+		ctx->force_reset = false;
+		ctx->panel_info->reset(ctx);
+		mutex_lock(&ctx->lock);
+		ret = ctx->panel_info->init_sequence(ctx);
+		if (!ret) {
+			ctx->prepared = true;
+			ctx->programmed_index = index;
+		}
+		mutex_unlock(&ctx->lock);
+		if (ret < 0)
+			dev_err(&ctx->dsi[0]->dev,
+				"Failed to reinit panel for refresh change: %d\n",
+				ret);
+		return ret;
 	}
 
 	ctx->force_reset = false;
@@ -312,9 +329,6 @@ static int nt36532_prepare(struct drm_panel *panel)
 	ret = backlight_disable(ctx->backlight);
 	if (ret)
 		return ret;
-
-	if (supplies_on)
-		regulator_bulk_disable(nsupplies, ctx->supplies);
 
 	ret = regulator_bulk_enable(nsupplies, ctx->supplies);
 	if (ret < 0)
