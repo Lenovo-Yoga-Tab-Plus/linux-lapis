@@ -2455,6 +2455,53 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
 	disable_irq(msm_host->irq);
 }
 
+static bool dsi_clk_rates_match(long old_rate, long new_rate);
+
+bool msm_dsi_host_byte_clk_matches_mode(struct mipi_dsi_host *host,
+					bool is_bonded_dsi)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	unsigned long want, have;
+	bool match = false;
+
+	mutex_lock(&msm_host->dev_mutex);
+	if (!msm_host->power_on || !msm_host->mode || !msm_host->byte_clk)
+		goto out;
+
+	/*
+	 * set_display_mode() has already stored the new mode. The PLL is
+	 * still running at the previous rate. A match means the refresh
+	 * change is porches only and the PHY does not have to relock.
+	 */
+	want = dsi_byte_clk_get_rate(host, is_bonded_dsi, msm_host->mode);
+	have = clk_get_rate(msm_host->byte_clk);
+	match = dsi_clk_rates_match(have, want);
+
+out:
+	mutex_unlock(&msm_host->dev_mutex);
+	return match;
+}
+
+int msm_dsi_host_reprogram(struct mipi_dsi_host *host, bool is_bonded_dsi,
+			   struct msm_dsi_phy *phy)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	int ret = 0;
+
+	mutex_lock(&msm_host->dev_mutex);
+	if (!msm_host->power_on || !msm_host->mode || !phy) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	dsi_timing_setup(msm_host, is_bonded_dsi);
+	dsi_ctrl_enable(msm_host, &phy->timing.shared_timings, phy);
+
+out:
+	mutex_unlock(&msm_host->dev_mutex);
+	return ret;
+}
+
 int msm_dsi_host_enable(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
