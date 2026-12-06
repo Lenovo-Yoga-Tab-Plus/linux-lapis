@@ -33,6 +33,8 @@
 /* Line and frame length from the CamX table, registers 0x320c and 0x320e. */
 #define SC202CS_HTS		0x0778
 #define SC202CS_VTS		0x04da
+#define SC202CS_VTS_MAX		0x7fff
+#define SC202CS_REG_VTS		CCI_REG16(0x320e)
 #define SC202CS_LINK_FREQ	288000000ULL
 /* One RAW10 lane. The link frequency is the per-lane symbol rate. */
 #define SC202CS_PIXEL_RATE	(SC202CS_LINK_FREQ * 2 / 10)
@@ -44,6 +46,10 @@
  * exposure in half-line units, so this is 618 lines.
  */
 #define SC202CS_EXPOSURE_DEFAULT 618
+
+static const s64 sc202cs_link_freq_menu[] = {
+	SC202CS_LINK_FREQ,
+};
 
 /* DOVDD, then DVDD, then AVDD. The bulk helper enables them in this order. */
 static const char *const sc202cs_supply_name[] = {
@@ -62,6 +68,7 @@ struct sc202cs {
 	struct regmap *regmap;
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *vblank;
 	struct mutex mutex;
 	bool streaming;
 };
@@ -143,16 +150,36 @@ static int sc202cs_write_exposure(struct sc202cs *sc, unsigned int exposure)
 	return cci_multi_reg_write(sc->regmap, regs, ARRAY_SIZE(regs), NULL);
 }
 
+static int sc202cs_write_vblank(struct sc202cs *sc, unsigned int vblank)
+{
+	return cci_write(sc->regmap, SC202CS_REG_VTS,
+			 SC202CS_HEIGHT + vblank, NULL);
+}
+
 static int sc202cs_set_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct sc202cs *sc = container_of(ctrl->handler, struct sc202cs, ctrls);
 	int ret;
+
+	if (ctrl->id == V4L2_CID_VBLANK) {
+		s64 exp_max = SC202CS_HEIGHT + ctrl->val - SC202CS_EXPOSURE_MARGIN;
+
+		ret = __v4l2_ctrl_modify_range(sc->exposure,
+					       SC202CS_EXPOSURE_MIN, exp_max, 1,
+					       min_t(s64, exp_max,
+						     SC202CS_EXPOSURE_DEFAULT));
+		if (ret)
+			return ret;
+	}
 
 	/* The cached value is written once streaming has powered the sensor. */
 	if (!pm_runtime_get_if_active(sc->dev))
 		return 0;
 
 	switch (ctrl->id) {
+	case V4L2_CID_VBLANK:
+		ret = sc202cs_write_vblank(sc, ctrl->val);
+		break;
 	case V4L2_CID_EXPOSURE:
 		ret = sc202cs_write_exposure(sc, ctrl->val);
 		break;
@@ -176,16 +203,20 @@ static const struct v4l2_ctrl_ops sc202cs_ctrl_ops = {
 static int sc202cs_init_controls(struct sc202cs *sc)
 {
 	struct v4l2_fwnode_device_properties props;
+	struct v4l2_ctrl *link_freq;
 	struct v4l2_ctrl *pixel_rate;
 	struct v4l2_ctrl *hblank;
-	struct v4l2_ctrl *vblank;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(&sc->ctrls, 8);
+	ret = v4l2_ctrl_handler_init(&sc->ctrls, 9);
 	if (ret)
 		return ret;
 
 	sc->ctrls.lock = &sc->mutex;
+	link_freq = v4l2_ctrl_new_int_menu(&sc->ctrls, NULL,
+					   V4L2_CID_LINK_FREQ,
+					   ARRAY_SIZE(sc202cs_link_freq_menu) - 1,
+					   0, sc202cs_link_freq_menu);
 	pixel_rate = v4l2_ctrl_new_std(&sc->ctrls, NULL, V4L2_CID_PIXEL_RATE,
 				       SC202CS_PIXEL_RATE, SC202CS_PIXEL_RATE, 1,
 				       SC202CS_PIXEL_RATE);
@@ -193,10 +224,11 @@ static int sc202cs_init_controls(struct sc202cs *sc)
 				   SC202CS_HTS - SC202CS_WIDTH,
 				   SC202CS_HTS - SC202CS_WIDTH, 1,
 				   SC202CS_HTS - SC202CS_WIDTH);
-	vblank = v4l2_ctrl_new_std(&sc->ctrls, NULL, V4L2_CID_VBLANK,
-				   SC202CS_VTS - SC202CS_HEIGHT,
-				   SC202CS_VTS - SC202CS_HEIGHT, 1,
-				   SC202CS_VTS - SC202CS_HEIGHT);
+	sc->vblank = v4l2_ctrl_new_std(&sc->ctrls, &sc202cs_ctrl_ops,
+				       V4L2_CID_VBLANK,
+				       SC202CS_VTS - SC202CS_HEIGHT,
+				       SC202CS_VTS_MAX - SC202CS_HEIGHT, 1,
+				       SC202CS_VTS - SC202CS_HEIGHT);
 	sc->exposure = v4l2_ctrl_new_std(&sc->ctrls, &sc202cs_ctrl_ops,
 					 V4L2_CID_EXPOSURE, SC202CS_EXPOSURE_MIN,
 					 SC202CS_EXPOSURE_MAX, 1,
@@ -219,9 +251,12 @@ static int sc202cs_init_controls(struct sc202cs *sc)
 		goto free_ctrls;
 	}
 
-	pixel_rate->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	vblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	if (link_freq)
+		link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	if (pixel_rate)
+		pixel_rate->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	if (hblank)
+		hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	return 0;
 
 free_ctrls:
@@ -279,10 +314,11 @@ static int sc202cs_init_state(struct v4l2_subdev *sd,
 static int sc202cs_set_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct sc202cs *sc = to_sc202cs(sd);
+	struct v4l2_subdev_state *state;
 	int ret = 0;
 
-	/* Same lock as sc202cs_set_ctrl(), via the control handler. */
-	mutex_lock(&sc->mutex);
+	/* Same lock as sc202cs_set_ctrl(), via state_lock == ctrls.lock. */
+	state = v4l2_subdev_lock_and_get_active_state(sd);
 
 	if (!enable) {
 		if (!sc->streaming)
@@ -313,13 +349,17 @@ static int sc202cs_set_stream(struct v4l2_subdev *sd, int enable)
 	if (ret)
 		goto err;
 
-	ret = cci_multi_reg_write(sc->regmap, sc202cs_stream_on,
-				  ARRAY_SIZE(sc202cs_stream_on), NULL);
+	/* Apply any cached vblank and exposure before streaming starts. */
+	ret = sc202cs_write_vblank(sc, sc->vblank->val);
 	if (ret)
 		goto err;
 
-	/* The mode table programs the default; keep a later exposure request. */
 	ret = sc202cs_write_exposure(sc, sc->exposure->val);
+	if (ret)
+		goto err;
+
+	ret = cci_multi_reg_write(sc->regmap, sc202cs_stream_on,
+				  ARRAY_SIZE(sc202cs_stream_on), NULL);
 	if (ret)
 		goto err;
 
@@ -329,7 +369,7 @@ static int sc202cs_set_stream(struct v4l2_subdev *sd, int enable)
 err:
 	pm_runtime_put(sc->dev);
 out:
-	mutex_unlock(&sc->mutex);
+	v4l2_subdev_unlock_state(state);
 	return ret;
 }
 
@@ -386,6 +426,7 @@ static int sc202cs_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(sc->reset_gpio), "reset gpio\n");
 
 	v4l2_i2c_subdev_init(&sc->sd, client, &sc202cs_subdev_ops);
+	v4l2_i2c_subdev_set_name(&sc->sd, client, "sc202cs", NULL);
 	sc->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	sc->sd.internal_ops = &sc202cs_internal_ops;
 	mutex_init(&sc->mutex);
@@ -428,6 +469,7 @@ static int sc202cs_probe(struct i2c_client *client)
 
 err_rpm:
 	pm_runtime_disable(dev);
+	pm_runtime_set_suspended(dev);
 err_power:
 	sc202cs_power_off(dev);
 err_subdev:
