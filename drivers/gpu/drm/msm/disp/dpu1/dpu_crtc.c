@@ -856,15 +856,43 @@ static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
 	gc_lut->flags = 0;
 }
 
+/*
+ * PQ-space BT.2020 -> DCI-P3 gamut matrix for DSPP PCC (S3.15 two's complement,
+ * 1.0 = 32768). Each row sums to exactly 32768 so neutral grays, black, and
+ * white are invariant. Compensates for Mutter encoding HDR frames in BT.2020
+ * RGB while the NT36532 panel is native DCI-P3 without an IGC block ahead of
+ * PCC.
+ */
+static const struct dpu_hw_pcc_cfg dpu_hdr_pcc_bt2020_to_p3 = {
+	.r = {
+		.r = (u32)(s32)38666,	/*  1.180 */
+		.g = (u32)(s32)-3604,	/* -0.110 */
+		.b = (u32)(s32)-2294,	/* -0.070 */
+	},
+	.g = {
+		.r = (u32)(s32)-2621,	/* -0.080 */
+		.g = (u32)(s32)36372,	/*  1.110 */
+		.b = (u32)(s32)-983,	/* -0.030 */
+	},
+	.b = {
+		.r = (u32)(s32)-328,	/* -0.010 */
+		.g = (u32)(s32)-655,	/* -0.020 */
+		.b = (u32)(s32)33751,	/*  1.030 */
+	},
+};
+
 static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 {
 	struct drm_crtc_state *state = crtc->state;
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
 	struct dpu_hw_pcc_cfg cfg;
 	struct dpu_hw_gc_lut *gc_lut;
 	struct dpu_hw_ctl *ctl;
 	struct dpu_hw_dspp *dspp;
+	bool hdr_pq = dpu_crtc->hdr_gamma &&
+		      state->gamma_lut == dpu_crtc->hdr_gamma;
 	int i;
 
 
@@ -879,11 +907,14 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 			continue;
 
 		if (dspp->ops.setup_pcc) {
-			if (!state->ctm) {
-				dspp->ops.setup_pcc(dspp, NULL);
-			} else {
+			if (state->ctm) {
 				_dpu_crtc_get_pcc_coeff(state, &cfg);
 				dspp->ops.setup_pcc(dspp, &cfg);
+			} else if (hdr_pq) {
+				cfg = dpu_hdr_pcc_bt2020_to_p3;
+				dspp->ops.setup_pcc(dspp, &cfg);
+			} else {
+				dspp->ops.setup_pcc(dspp, NULL);
 			}
 
 			/* stage config flush mask */
@@ -1625,12 +1656,12 @@ static bool dpu_crtc_gamma_same(const struct drm_property_blob *a,
 }
 
 /*
- * The NT36532 stays on its gamma-2.2, 10-bit DSC link. There is no
- * enter-HDR command. GNOME sets the PQ EOTF and leaves its gamma ramp
- * installed, so PQ codes were displayed as gamma and the desktop went
- * white. Compose the PQ-to-panel curve with that ramp. 417.7 cd/m2 lands
- * on full white and anything above clips. Turning HDR off restores the
- * ramp userspace had set.
+ * The NT36532 stays on its gamma-2.2, DCI-P3, 10-bit DSC link. There is no
+ * enter-HDR command. GNOME sets BT.2020 RGB + ST 2084 PQ and leaves its gamma
+ * ramp installed, so DSPP PCC maps BT.2020 toward DCI-P3 and DSPP GC applies
+ * the PQ-to-panel curve (black floor subtracted, 672.7 cd/m2 peak) composed
+ * with any userspace ramp. Turning HDR off restores the ramp userspace set and
+ * disables the HDR PCC matrix.
  */
 static void dpu_crtc_program_hdr_gamma(struct drm_crtc *crtc,
 				       struct drm_crtc_state *crtc_state)

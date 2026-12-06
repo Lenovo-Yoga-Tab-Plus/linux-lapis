@@ -507,15 +507,20 @@ static int nt36532_unprepare(struct drm_panel *panel)
 
 
 /*
- * Stock ZUI marks both the Tianma and BOE NT36532 nodes HDR-capable:
- *   qcom,mdss-dsi-panel-peak-brightness = <0x401640>  (419.8 cd/m2)
- *   qcom,mdss-dsi-panel-blackness-level = <0xc9e>     (0.323 cd/m2)
- *   qcom,mdss-dsi-panel-hdr-color-primaries, units of 1/50000:
- *     white 0.290,0.310  red 0.640,0.340  green 0.310,0.600  blue 0.160,0.060
- * There is no panel DCS "enter HDR" command. The link stays 10-bit DSC.
- * CTA coded value 98 is 50*2^(98/32) = 417.7 cd/m2, and min value 71 is
- * 417.7*((71/255)^2)/100 = 0.324 cd/m2. Max frame-average is not in the
- * DT; coded value 64 is 200 cd/m2. Primaries are near sRGB/BT.709.
+ * Stock ZUI marks both the Tianma and BOE NT36532 nodes HDR-capable, and the
+ * factory Lenovo QDCM HDR calibration (PostBlendHdrBlob + PostBlendGamut)
+ * measures a native DCI-P3, gamma-2.2 panel with 678.3 cd/m2 peak luminance
+ * and 400 cd/m2 SDR full-frame luminance. There is no panel DCS "enter HDR"
+ * command; the link stays 10-bit DSC and DPU DSPP PCC + GC convert BT.2020
+ * ST 2084 PQ into DCI-P3 gamma 2.2.
+ *
+ * CTA-861-G HDR static metadata coded values:
+ *   max luminance:     120 -> 50 * 2^(120/32) = 672.7 cd/m2
+ *   max frame-average:  96 -> 50 * 2^(96/32)  = 400.0 cd/m2
+ *   min luminance:       7 -> 672.7 * ((7/255)^2) / 100 = 0.0051 cd/m2
+ * Using the standard 0.005 cd/m2 HDR10 mastering floor (rather than the LCD's
+ * 0.32-0.57 cd/m2 backlight bleed, which is already physical at pixel code 0)
+ * keeps Mutter from lifting black pixels to a milky gray haze.
  */
 static void lapis_edid_checksum(u8 *block)
 {
@@ -532,10 +537,10 @@ static void lapis_build_edid(u8 *edid)
 	static const u8 header[8] = {
 		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00
 	};
-	/* white, red, green, blue, in CTA 1/50000 units. */
+	/* DCI-P3 (D65) white, red, green, blue, in CTA 1/50000 units. */
 	static const u16 primaries[8] = {
-		0x38a4, 0x3c8c, 0x7d00, 0x4268,
-		0x3c8c, 0x7530, 0x1f40, 0x0bb8,
+		0x3d13, 0x4042, 0x84d0, 0x3e80,
+		0x33c2, 0x86c4, 0x1d4c, 0x0bb8,
 	};
 	static const char name[13] = "Yoga Tab Plus";
 	u16 wx, wy, rx, ry, gx, gy, bx, by;
@@ -612,9 +617,9 @@ static void lapis_build_edid(u8 *edid)
 	cta[10] = BIT(HDMI_EOTF_TRADITIONAL_GAMMA_SDR) |
 		  BIT(HDMI_EOTF_SMPTE_ST2084);
 	cta[11] = BIT(HDMI_STATIC_METADATA_TYPE1);
-	cta[12] = 98;
-	cta[13] = 64;
-	cta[14] = 71;
+	cta[12] = 120;
+	cta[13] = 96;
+	cta[14] = 7;
 	lapis_edid_checksum(cta);
 }
 
@@ -1248,7 +1253,7 @@ void nt36532_connector_init(struct drm_panel *panel,
 		drm_connector_attach_colorspace_property(connector);
 	ctx->hdr_props = true;
 	dev_info(dev->dev,
-		 "NT36532 HDR: 418 cd/m2 peak, 0.32 cd/m2 black, PQ + SDR gamma\n");
+		 "NT36532 HDR: 673 cd/m2 peak, 400 cd/m2 avg, DCI-P3, PQ + SDR gamma\n");
 }
 EXPORT_SYMBOL_GPL(nt36532_connector_init);
 
