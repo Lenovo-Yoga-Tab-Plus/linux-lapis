@@ -1275,6 +1275,7 @@
 		reg = <0x30>;
 		orientation-switch;
 		mode-switch;
+		status = "okay";
 
 		ports {
 			#address-cells = <1>;
@@ -1288,8 +1289,6 @@
 				};
 			};
 		};
-
-		status = "okay";
 	};
 
 	/*
