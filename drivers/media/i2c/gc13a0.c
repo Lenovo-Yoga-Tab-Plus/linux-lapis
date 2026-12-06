@@ -361,11 +361,15 @@ static int gc13a0_set_format(struct v4l2_subdev *sd,
 			return -EBUSY;
 
 		if (mode != gc13a0->mode) {
+			const struct gc13a0_mode *old_mode = gc13a0->mode;
+
 			/* The control handlers look at the current mode. */
 			gc13a0->mode = mode;
 			ret = gc13a0_update_mode_controls(gc13a0, mode);
-			if (ret)
+			if (ret) {
+				gc13a0->mode = old_mode;
 				return ret;
+			}
 		}
 	}
 
@@ -790,6 +794,7 @@ static int gc13a0_probe(struct i2c_client *client)
 
 err_rpm:
 	pm_runtime_disable(dev);
+	pm_runtime_set_suspended(dev);
 	v4l2_subdev_cleanup(&gc13a0->sd);
 err_entity:
 	media_entity_cleanup(&gc13a0->sd.entity);
