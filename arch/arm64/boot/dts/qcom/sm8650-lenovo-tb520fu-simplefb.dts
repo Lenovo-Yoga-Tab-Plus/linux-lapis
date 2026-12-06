@@ -77,3 +77,8 @@
 &usb_dp_qmpphy_out {
 	/delete-property/ remote-endpoint;
 };
+
+/* connector@0 is gone, so the redriver graph has nothing to point at. */
+&ps5169_orientation_switch {
+	/delete-property/ remote-endpoint;
+};
