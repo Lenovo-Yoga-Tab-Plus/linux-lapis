@@ -6,13 +6,16 @@
 // register profile in the ACF firmware, so the DAI ops only gate power.
 //
 
+#include <linux/atomic.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/firmware.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/tlv.h>
@@ -81,6 +84,8 @@ struct aw88461 {
 	struct regmap *regmap;
 	/* Serializes profile loads and power sequencing. */
 	struct mutex lock;
+	struct work_struct stream_work;
+	atomic_t stream_on;
 	struct aw_container *aw_cfg;
 
 	unsigned int amppd_st;
@@ -340,21 +345,63 @@ static int aw88461_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
 	return 0;
 }
 
+static void aw88461_stream_work(struct work_struct *work)
+{
+	struct aw88461 *aw = container_of(work, struct aw88461, stream_work);
+
+	mutex_lock(&aw->lock);
+	if (atomic_read(&aw->stream_on))
+		aw88461_start(aw);
+	else
+		aw88461_dev_stop(aw);
+	mutex_unlock(&aw->lock);
+}
+
+static int aw88461_trigger(struct snd_pcm_substream *substream, int cmd,
+			   struct snd_soc_dai *dai)
+{
+	struct aw88461 *aw = snd_soc_component_get_drvdata(dai->component);
+
+	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return 0;
+
+	/*
+	 * The AW88461 PLL needs the Secondary TDM0 clock already running, so
+	 * startup cannot happen in prepare/mute_stream before trigger(START).
+	 * Defer the sleeping I2C sequencing to a work item instead.
+	 */
+	switch (cmd) {
+	case SNDRV_PCM_TRIGGER_START:
+	case SNDRV_PCM_TRIGGER_RESUME:
+	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		atomic_set(&aw->stream_on, 1);
+		queue_work(system_dfl_wq, &aw->stream_work);
+		break;
+	case SNDRV_PCM_TRIGGER_STOP:
+	case SNDRV_PCM_TRIGGER_SUSPEND:
+	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+		atomic_set(&aw->stream_on, 0);
+		queue_work(system_dfl_wq, &aw->stream_work);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
 static int aw88461_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 {
 	struct aw88461 *aw = snd_soc_component_get_drvdata(dai->component);
 
-	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
+	if (stream != SNDRV_PCM_STREAM_PLAYBACK || !mute)
 		return 0;
 
-	/*
-	 * Start and stop sleep on I2C. mute_stream may sleep; trigger may not.
-	 */
+	/* Synchronously cancel any pending start and mute before teardown. */
+	atomic_set(&aw->stream_on, 0);
+	cancel_work_sync(&aw->stream_work);
 	mutex_lock(&aw->lock);
-	if (mute)
-		aw88461_dev_stop(aw);
-	else
-		aw88461_start(aw);
+	aw88461_dev_stop(aw);
 	mutex_unlock(&aw->lock);
 	return 0;
 }
@@ -362,6 +409,7 @@ static int aw88461_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 static const struct snd_soc_dai_ops aw88461_dai_ops = {
 	.set_fmt = aw88461_set_fmt,
 	.set_tdm_slot = aw88461_set_tdm_slot,
+	.trigger = aw88461_trigger,
 	.mute_stream = aw88461_mute_stream,
 };
 
@@ -510,6 +558,8 @@ static int aw88461_playback_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct aw88461 *aw = snd_soc_component_get_drvdata(component);
 
+	atomic_set(&aw->stream_on, 0);
+	cancel_work_sync(&aw->stream_work);
 	guard(mutex)(&aw->lock);
 	aw88461_dev_stop(aw);
 
@@ -647,6 +697,10 @@ static int aw88461_i2c_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	mutex_init(&aw->lock);
+	atomic_set(&aw->stream_on, 0);
+	ret = devm_work_autocancel(dev, &aw->stream_work, aw88461_stream_work);
+	if (ret)
+		return ret;
 	i2c_set_clientdata(i2c, aw);
 
 	aw->regmap = devm_regmap_init_i2c(i2c, &aw88461_regmap_config);
