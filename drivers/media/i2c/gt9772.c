@@ -359,6 +359,7 @@ static int gt9772_probe(struct i2c_client *client)
 err_pm_runtime:
 	pm_runtime_disable(&client->dev);
 	pm_runtime_put_noidle(&client->dev);
+	pm_runtime_set_suspended(&client->dev);
 	gt9772_power_off(gt9772);
 err_cleanup_media:
 	media_entity_cleanup(&gt9772->sd.entity);
@@ -402,7 +403,7 @@ static DEFINE_RUNTIME_DEV_PM_OPS(gt9772_pm_ops,
 static struct i2c_driver gt9772_i2c_driver = {
 	.driver = {
 		.name = "gt9772",
-		.pm = pm_sleep_ptr(&gt9772_pm_ops),
+		.pm = pm_ptr(&gt9772_pm_ops),
 		.of_match_table = gt9772_of_match,
 	},
 	.probe = gt9772_probe,
