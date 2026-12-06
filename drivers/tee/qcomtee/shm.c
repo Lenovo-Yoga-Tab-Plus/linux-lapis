@@ -131,9 +131,10 @@ static int qcomtee_shm_unregister(struct tee_context *ctx, struct tee_shm *shm)
  * coexist, and any second allocation failed with -EBUSY. It also aliased
  * the TA-staging mapping when both used rmem->base directly.
  *
- * This replaces it with a small page-granular sub-allocator over the
- * whole qseecom-region (resolved from DT at runtime, never a hard-coded
- * address): the region is memremap()'d once (WB, matching the working
+ * This replaces it with a small page-granular sub-allocator over
+ * qcomtee-region (resolved from DT at runtime, never a hard-coded
+ * address). That carveout is distinct from qseecom-region, which
+ * qseecom maps write-combine: the region is memremap()'d once (WB, matching the working
  * load path) and slices are handed out via a bitmap. Each slice gets its
  * own SHM-bridge handle so it can be freed independently, and TA staging
  * and listener buffers share the carveout without colliding.
@@ -150,7 +151,7 @@ static int qcomtee_shm_unregister(struct tee_context *ctx, struct tee_shm *shm)
  */
 
 static DEFINE_MUTEX(qcomtee_carve_lock);
-static void __iomem *qcomtee_carve_va;
+static void *qcomtee_carve_va;
 static phys_addr_t qcomtee_carve_phys;
 static size_t qcomtee_carve_size;
 static unsigned long *qcomtee_carve_map;
@@ -162,11 +163,11 @@ module_param_named(dma32_max, qcomtee_dma32_max, ulong, 0644);
 MODULE_PARM_DESC(dma32_max,
 		 "Max shm size served from GFP_DMA32 (default 512 KiB)");
 
-/* Carve exact-0x7000 RPMB-sized requests from qseecom-region when low. */
+/* Carve exact-0x7000 RPMB-sized requests from qcomtee-region when low. */
 static bool qcomtee_carve_for_7000 = true;
 module_param_named(carve_for_7000, qcomtee_carve_for_7000, bool, 0644);
 MODULE_PARM_DESC(carve_for_7000,
-		 "Prefer qseecom-region carveout for 0x7000 listener buffers");
+		 "Prefer qcomtee-region carveout for 0x7000 listener buffers");
 
 static bool qcomtee_no_dma32;
 module_param_named(no_dma32, qcomtee_no_dma32, bool, 0644);
@@ -174,18 +175,18 @@ MODULE_PARM_DESC(no_dma32, "Disable DMA32 path (experiment)");
 
 static bool qcomtee_no_carve;
 module_param_named(no_carve, qcomtee_no_carve, bool, 0644);
-MODULE_PARM_DESC(no_carve, "Disable qseecom-region carveout (experiment)");
+MODULE_PARM_DESC(no_carve, "Disable qcomtee-region carveout (experiment)");
 
 static int qcomtee_carve_ensure_locked(void)
 {
 	struct reserved_mem *rmem;
 	struct device_node *np;
-	void __iomem *va;
+	void *va;
 
 	if (qcomtee_carve_va)
 		return 0;
 
-	np = of_find_node_by_path("/reserved-memory/qseecom-region");
+	np = of_find_node_by_path("/reserved-memory/qcomtee-region");
 	if (!np)
 		return -ENOMEM;
 	rmem = of_reserved_mem_lookup(np);
@@ -208,10 +209,25 @@ static int qcomtee_carve_ensure_locked(void)
 	qcomtee_carve_phys = rmem->base;
 	qcomtee_carve_size = rmem->size;
 	qcomtee_carve_npages = rmem->size / PAGE_SIZE;
-	pr_info("carve ready phys=%pap size=%zx (%u pages)\n",
-		&qcomtee_carve_phys, qcomtee_carve_size,
-		qcomtee_carve_npages);
+	pr_debug("carve ready phys=%pap size=%zx (%u pages)\n",
+		 &qcomtee_carve_phys, qcomtee_carve_size,
+		 qcomtee_carve_npages);
 	return 0;
+}
+
+static void qcomtee_carve_cleanup(void)
+{
+	mutex_lock(&qcomtee_carve_lock);
+	if (qcomtee_carve_va) {
+		memunmap(qcomtee_carve_va);
+		qcomtee_carve_va = NULL;
+	}
+	kfree(qcomtee_carve_map);
+	qcomtee_carve_map = NULL;
+	qcomtee_carve_phys = 0;
+	qcomtee_carve_size = 0;
+	qcomtee_carve_npages = 0;
+	mutex_unlock(&qcomtee_carve_lock);
 }
 
 static int qcomtee_carve_alloc(struct tee_shm *shm, size_t size)
@@ -239,12 +255,12 @@ static int qcomtee_carve_alloc(struct tee_shm *shm, size_t size)
 	bitmap_set(qcomtee_carve_map, off, npages);
 	mutex_unlock(&qcomtee_carve_lock);
 
-	shm->kaddr = (void __force *)((char __force *)qcomtee_carve_va +
-				      off * PAGE_SIZE);
+	shm->kaddr = (u8 *)qcomtee_carve_va + off * PAGE_SIZE;
 	shm->paddr = qcomtee_carve_phys + off * PAGE_SIZE;
 	shm->size = npages * PAGE_SIZE;
 	shm->pages = NULL;
 	shm->num_pages = 0;
+	memzero_explicit(shm->kaddr, shm->size);
 
 	ret = qcom_tzmem_shm_bridge_create(shm->paddr, shm->size,
 					   &shm->sec_world_id);
@@ -256,9 +272,9 @@ static int qcomtee_carve_alloc(struct tee_shm *shm, size_t size)
 		return ret;
 	}
 
-	pr_info("shm carve size=%zx paddr=%pap (%s)\n", shm->size,
-		&shm->paddr,
-		(shm->paddr + shm->size <= 0x100000000ULL) ? "low" : "HIGH");
+	pr_debug("shm carve size=%zx paddr=%pap (%s)\n", shm->size,
+		 &shm->paddr,
+		 (shm->paddr + shm->size <= 0x100000000ULL) ? "low" : "HIGH");
 	return 0;
 }
 
@@ -267,18 +283,17 @@ static bool qcomtee_carve_contains(struct tee_shm *shm)
 	void *k = shm->kaddr;
 
 	return k && qcomtee_carve_va &&
-	       (void __force *)k >= (void __force *)qcomtee_carve_va &&
-	       (void __force *)k < (void __force *)((char __force *)qcomtee_carve_va +
-						    qcomtee_carve_size);
+	       k >= qcomtee_carve_va &&
+	       k < (void *)((u8 *)qcomtee_carve_va + qcomtee_carve_size);
 }
 
 static void qcomtee_carve_free(struct tee_shm *shm)
 {
-	unsigned long off = ((char __force *)shm->kaddr -
-			     (char __force *)qcomtee_carve_va) / PAGE_SIZE;
+	unsigned long off = ((u8 *)shm->kaddr - (u8 *)qcomtee_carve_va) / PAGE_SIZE;
 	unsigned int npages = shm->size / PAGE_SIZE;
 
 	qcom_tzmem_shm_bridge_delete(shm->sec_world_id);
+	memzero_explicit(shm->kaddr, shm->size);
 	mutex_lock(&qcomtee_carve_lock);
 	bitmap_clear(qcomtee_carve_map, off, npages);
 	mutex_unlock(&qcomtee_carve_lock);
@@ -336,7 +351,7 @@ static int qcomtee_dma32_alloc(struct tee_shm *shm, size_t size)
 		return ret;
 	}
 
-	pr_info("shm dma32 size=%zx paddr=%pap\n", shm->size, &shm->paddr);
+	pr_debug("shm dma32 size=%zx paddr=%pap\n", shm->size, &shm->paddr);
 	return 0;
 }
 
@@ -410,6 +425,7 @@ static void pool_op_free(struct tee_shm_pool *pool, struct tee_shm *shm)
 
 static void pool_op_destroy_pool(struct tee_shm_pool *pool)
 {
+	qcomtee_carve_cleanup();
 	kfree(pool);
 }
 

@@ -550,6 +550,15 @@ struct drm_atomic_commit {
 	bool duplicated : 1;
 
 	/**
+	 * @test_only:
+	 *
+	 * Set by the atomic ioctl for DRM_MODE_ATOMIC_TEST_ONLY. The commit
+	 * structure has no copy of that userspace flag otherwise, and
+	 * atomic_check runs for both a test and a real commit.
+	 */
+	bool test_only : 1;
+
+	/**
 	 * @checked:
 	 *
 	 * Indicates the state has been checked and thus must no longer

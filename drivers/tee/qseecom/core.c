@@ -65,7 +65,6 @@ int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
 			       u64 ipfn_and_s_perm_flags, u64 size_and_flags,
 			       u64 ns_vmids, u64 *handle);
 int qcom_scm_shm_bridge_delete(u64 handle);
-int qcom_scm_shm_bridge_delete(u64 handle);
 
 /* Physical alignment TZ requires of an application image / heap base. */
 #define QSEECOM_TEE_IMAGE_ALIGN		SZ_4M
@@ -2149,6 +2148,10 @@ static int qseecom_tee_setup_heaps(struct qseecom_tee *qtee)
 	if (ret && ret != -ENODEV)
 		return ret;
 
+	/*
+	 * qcomtee maps qcomtee-region write-back. This heap is the separate
+	 * qseecom-region, mapped write-combine, so the two never alias.
+	 */
 	ret = qseecom_tee_claim_heap(qtee, "qcom,qseecom-heap",
 				     &qtee->mem_bridge,
 				     &qtee->mem_bridge_valid,

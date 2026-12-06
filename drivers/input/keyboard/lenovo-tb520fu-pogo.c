@@ -621,10 +621,11 @@ static void tbkb_cleanup(void *data)
 		kb->stopped = true;
 	cancel_delayed_work_sync(&kb->plug_work);
 	cancel_work_sync(&kb->connect_work);
-	cancel_work_sync(&kb->led_work);
 	mutex_lock(&kb->lock);
 	tbkb_disconnect_locked(kb);
 	mutex_unlock(&kb->lock);
+	/* Unregister can queue led_work; cancel only after that. */
+	cancel_work_sync(&kb->led_work);
 	gpiod_set_value_cansleep(kb->power_gpio, 0);
 	if (kb->wake_irq > 0)
 		dev_pm_clear_wake_irq(kb->dev);
@@ -706,10 +707,6 @@ static int tbkb_probe(struct serdev_device *serdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to set parity\n");
 
-	ret = devm_add_action_or_reset(dev, tbkb_cleanup, kb);
-	if (ret)
-		return ret;
-
 	kb->swdev = devm_input_allocate_device(dev);
 	if (!kb->swdev)
 		return -ENOMEM;
@@ -724,6 +721,14 @@ static int tbkb_probe(struct serdev_device *serdev)
 	ret = input_register_device(kb->swdev);
 	if (ret)
 		return dev_err_probe(dev, ret, "tablet-mode switch\n");
+
+	/*
+	 * Registered after swdev so devm runs this first, while the switch
+	 * device is still alive.
+	 */
+	ret = devm_add_action_or_reset(dev, tbkb_cleanup, kb);
+	if (ret)
+		return ret;
 
 	kb->plug_irq = gpiod_to_irq(kb->plug_gpio);
 	if (kb->plug_irq < 0)
@@ -740,8 +745,13 @@ static int tbkb_probe(struct serdev_device *serdev)
 		if (kb->wake_irq < 0)
 			return dev_err_probe(dev, kb->wake_irq, "wake irq\n");
 
+		/*
+		 * The DT wake line is a falling edge. A level-low request
+		 * storms while the pin sits low; the handler is a no-op.
+		 * The IRQ stays disabled until suspend arms that edge.
+		 */
 		ret = devm_request_irq(dev, kb->wake_irq, tbkb_wake_irq,
-				       IRQF_TRIGGER_LOW | IRQF_NO_AUTOEN,
+				       IRQF_TRIGGER_FALLING | IRQF_NO_AUTOEN,
 				       "tb520fu-pogo-wake", kb);
 		if (ret)
 			return dev_err_probe(dev, ret, "wake irq request\n");

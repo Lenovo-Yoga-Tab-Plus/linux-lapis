@@ -671,6 +671,7 @@ struct haptics_chip {
 	struct class			hap_class;
 	struct regulator		*hpwr_vreg;
 	struct hrtimer			hbst_off_timer;
+	struct work_struct		hbst_off_work;
 	struct notifier_block		hboost_nb;
 	struct mutex			vmax_lock;
 	struct work_struct		set_gain_work;
@@ -1560,6 +1561,8 @@ static int haptics_wait_hboost_ready(struct haptics_chip *chip)
 	if ((hrtimer_get_remaining(&chip->hbst_off_timer) > 0) ||
 			hrtimer_active(&chip->hbst_off_timer)) {
 		hrtimer_cancel(&chip->hbst_off_timer);
+		/* Drop a queued disable so the boost stays on. */
+		cancel_work(&chip->hbst_off_work);
 		dev_dbg(chip->dev, "hboost is still on, ignore\n");
 		return 0;
 	}
@@ -6340,13 +6343,18 @@ static ssize_t vmax_mv_debug_store(const struct class *c,
 	if (kstrtoint(buf, 0, &val))
 		return -EINVAL;
 
-	if (val >= 0) {
-	    dev_err(chip->dev, "change vmax_mv %d -> %d\n",
-	            chip->config.vmax_mv, val);
-	    chip->config.vmax_mv_debug = val;
-	} else {
-	    chip->config.vmax_mv_debug = 0;
+	if (val < 0) {
+		chip->config.vmax_mv_debug = 0;
+		return count;
 	}
+
+	/* Actuator limit, not the ~10 V HV boost ceiling. */
+	if ((u32)val > chip->config.vmax_mv)
+		val = chip->config.vmax_mv;
+
+	dev_err(chip->dev, "change vmax_mv %d -> %d\n",
+		chip->config.vmax_mv, val);
+	chip->config.vmax_mv_debug = val;
 	return count;
 }
 
@@ -6381,10 +6389,10 @@ static bool is_swr_supported(struct haptics_chip *chip)
 	return true;
 }
 
-static enum hrtimer_restart haptics_disable_hbst_timer(struct hrtimer *timer)
+static void haptics_hbst_off_work(struct work_struct *work)
 {
-	struct haptics_chip *chip = container_of(timer,
-			struct haptics_chip, hbst_off_timer);
+	struct haptics_chip *chip = container_of(work, struct haptics_chip,
+						 hbst_off_work);
 	int rc;
 
 	rc = haptics_boost_vreg_enable(chip, false);
@@ -6392,7 +6400,18 @@ static enum hrtimer_restart haptics_disable_hbst_timer(struct hrtimer *timer)
 		dev_err(chip->dev, "disable boost vreg failed, rc=%d\n", rc);
 	else
 		dev_dbg(chip->dev, "boost vreg is disabled\n");
+}
 
+static enum hrtimer_restart haptics_disable_hbst_timer(struct hrtimer *timer)
+{
+	struct haptics_chip *chip = container_of(timer,
+			struct haptics_chip, hbst_off_timer);
+
+	/*
+	 * nvmem_device_write() sleeps. The hrtimer runs in hard-IRQ context,
+	 * so the SDAM update is deferred.
+	 */
+	schedule_work(&chip->hbst_off_work);
 	return HRTIMER_NORESTART;
 }
 
@@ -6477,6 +6496,13 @@ static int haptics_probe(struct platform_device *pdev)
 		}
 	}
 
+	mutex_init(&chip->play.lock);
+	hrtimer_setup(&chip->hbst_off_timer, haptics_disable_hbst_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	INIT_DELAYED_WORK(&chip->stop_work, haptics_stop_constant_effect_play);
+	INIT_WORK(&chip->set_gain_work, haptics_set_gain_work);
+	INIT_WORK(&chip->hbst_off_work, haptics_hbst_off_work);
+
 	rc = devm_request_threaded_irq(chip->dev, chip->fifo_empty_irq,
 			NULL, fifo_empty_irq_handler,
 			IRQF_ONESHOT, "fifo-empty", chip);
@@ -6486,13 +6512,8 @@ static int haptics_probe(struct platform_device *pdev)
 		return rc;
 	}
 
-	mutex_init(&chip->play.lock);
 	disable_irq_nosync(chip->fifo_empty_irq);
 	chip->fifo_empty_irq_en = false;
-	hrtimer_setup(&chip->hbst_off_timer, haptics_disable_hbst_timer,
-		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	INIT_DELAYED_WORK(&chip->stop_work, haptics_stop_constant_effect_play);
-	INIT_WORK(&chip->set_gain_work, haptics_set_gain_work);
 
 	atomic_set(&chip->play.fifo_status.is_busy, 0);
 	atomic_set(&chip->play.fifo_status.written_done, 0);
@@ -6654,6 +6675,15 @@ static void haptics_remove(struct platform_device *pdev)
 {
 	struct haptics_chip *chip = dev_get_drvdata(&pdev->dev);
 
+	hrtimer_cancel(&chip->hbst_off_timer);
+	cancel_work_sync(&chip->hbst_off_work);
+	cancel_delayed_work_sync(&chip->stop_work);
+	cancel_work_sync(&chip->set_gain_work);
+#ifdef CONFIG_RICHTAP_FOR_PMIC_ENABLE
+	cancel_work_sync(&chip->richtap_stream_work);
+	cancel_work_sync(&chip->richtap_erase_work);
+#endif
+
 	if (chip->pbs_node)
 		of_node_put(chip->pbs_node);
 
@@ -6744,6 +6774,7 @@ static int haptics_suspend_config(struct device *dev)
 	 */
 	if (chip->wa_flags & SW_CTRL_HBST) {
 		hrtimer_cancel(&chip->hbst_off_timer);
+		cancel_work_sync(&chip->hbst_off_work);
 		haptics_boost_vreg_enable(chip, false);
 	}
 

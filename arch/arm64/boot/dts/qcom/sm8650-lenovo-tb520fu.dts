@@ -71,7 +71,14 @@
 				skin_hot: trip1 {
 					temperature = <50000>;
 					hysteresis = <2000>;
-					type = "hot";
+					type = "passive";
+				};
+
+				/* Well above skin_hot (50 C); normal use stays under this. */
+				skin_crit: trip2 {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "critical";
 				};
 			};
 
@@ -88,7 +95,7 @@
 						<&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						<&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
 						<&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-						<&backlight 1 2>;
+						<&backlight 1 1>;
 				};
 
 				map1 {
@@ -147,6 +154,13 @@
 					hysteresis = <2000>;
 					type = "passive";
 				};
+
+				/* 25 C above the passive alert; fast charge stays below this. */
+				batt1_crit: trip1 {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
 			};
 		};
 
@@ -159,6 +173,13 @@
 					temperature = <60000>;
 					hysteresis = <2000>;
 					type = "passive";
+				};
+
+				/* 30 C above the passive alert. */
+				usb1_crit: trip1 {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "critical";
 				};
 			};
 		};
@@ -373,6 +394,14 @@
 						remote-endpoint = <&wcd_usbss_sbu_mux>;
 					};
 				};
+
+				port@3 {
+					reg = <3>;
+
+					pmic_glink_redriver: endpoint {
+						remote-endpoint = <&ps5169_orientation_switch>;
+					};
+				};
 			};
 		};
 
@@ -453,8 +482,8 @@
 		/*
 		 * Android's qseecom publishes two 4 MiB-aligned heaps to TZ
 		 * at probe and keeps both bridged for the driver's lifetime:
-		 * qseecom_region (20 MiB) for HLOS to stage signed images,
-		 * and qseecom_ta_region (16 MiB) for TZ's own app allocations.
+		 * a 20 MiB HLOS staging reservation (split below) and
+		 * qseecom_ta_region (16 MiB) for TZ's own app allocations.
 		 * APP_START returns -ENOMEM when the image is handed over
 		 * from anywhere else, or when the TA heap was never shared.
 		 *
@@ -465,10 +494,25 @@
 		 *
 		 * These are no-map carveouts rather than reusable CMA so the
 		 * staging CPU map cannot race with the page allocator.
+		 *
+		 * The original 20 MiB (0x1400000) reservation is split so
+		 * qseecom (WC) and qcomtee (WB) cannot map the same pages:
+		 *   qseecom-region  8 MiB (0x800000)  WC staging heap
+		 *   qcomtee-region 12 MiB (0xc00000)  WB sub-allocator,
+		 *                                    holds the ~11 MiB TA
+		 *                                    plus listener slices
+		 * Total stays 20 MiB. Both stay 4 MiB aligned.
 		 */
 		qseecom_mem: qseecom-region {
 			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
-			size = <0x0 0x1400000>;
+			size = <0x0 0x800000>;
+			alignment = <0x0 0x400000>;
+			no-map;
+		};
+
+		qcomtee_mem: qcomtee-region {
+			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
+			size = <0x0 0xc00000>;
 			alignment = <0x0 0x400000>;
 			no-map;
 		};
@@ -1217,10 +1261,9 @@
 	};
 
 	/*
-	 * Parade PS5169 USB 3.2 / DP linear redriver. Orientation/mode switch
-	 * only for now — intercalating it into the SS PHY graph hung boot and
-	 * left MSM without a DRM card. Revisit the graph once the mux path is
-	 * proven with the Type-C switch callbacks alone.
+	 * Parade PS5169 USB 3.2 / DP linear redriver. Linked to connector@0
+	 * as a Type-C orientation switch and mode mux (port@3), the same way
+	 * the WCD SBU mux is linked. The SS PHY endpoint stays on port@1.
 	 *
 	 * Stock also describes an ON Semi redriver at 0x1c on this bus
 	 * (onnn,redriver) with status = "disabled", and ships only the
@@ -1232,6 +1275,20 @@
 		reg = <0x30>;
 		orientation-switch;
 		mode-switch;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				ps5169_orientation_switch: endpoint {
+					remote-endpoint = <&pmic_glink_redriver>;
+				};
+			};
+		};
+
 		status = "okay";
 	};
 
@@ -1775,6 +1832,11 @@
 	io-channel-names = "thermal";
 };
 
+&pm8550b_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(7)>;
+	io-channel-names = "thermal";
+};
+
 &pmk8550_vadc {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pm8550_fast_chg_default>;
@@ -2254,6 +2316,7 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-down;
+		input-enable;
 	};
 
 	amp_grp0_rst_default: amp-grp0-rst-default-state {

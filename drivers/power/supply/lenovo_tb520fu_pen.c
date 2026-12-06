@@ -113,6 +113,7 @@ struct tb_pen {
 	int last_error;
 };
 
+static DEFINE_MUTEX(pen_instance_lock);
 static struct tb_pen *pen_instance;
 
 static bool charge = true;
@@ -129,10 +130,13 @@ static void pen_kick(struct tb_pen *pen)
 
 static int pen_charge_set(const char *val, const struct kernel_param *kp)
 {
-	int ret = param_set_bool(val, kp);
+	int ret;
 
+	mutex_lock(&pen_instance_lock);
+	ret = param_set_bool(val, kp);
 	if (!ret && pen_instance)
 		pen_kick(pen_instance);
+	mutex_unlock(&pen_instance_lock);
 	return ret;
 }
 
@@ -564,30 +568,37 @@ static irqreturn_t pen_hall_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static int pen_setup_halls(struct tb_pen *pen)
+static void pen_quiesce(struct tb_pen *pen)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pen->ack_lock, flags);
+	pen->stopping = true;
+	spin_unlock_irqrestore(&pen->ack_lock, flags);
+	cancel_work_sync(&pen->dock_work);
+	cancel_delayed_work_sync(&pen->refresh_work);
+
+	mutex_lock(&pen->lock);
+	if (pen->tx_on) {
+		gpiod_set_value_cansleep(pen->enable, 0);
+		pen_request(pen, HQ_PROPERTY_SET, HQ_PEN_TX_ENABLE, 0, NULL);
+		pen->tx_on = false;
+	}
+	pen_forget(pen);
+	mutex_unlock(&pen->lock);
+	pen_publish(pen, false, false);
+}
+
+static void pen_devm_stop(void *data)
+{
+	pen_quiesce(data);
+}
+
+static int pen_setup_input(struct tb_pen *pen)
 {
 	struct device *dev = pen->dev;
-	struct gpio_descs *halls;
 	struct input_dev *idev;
-	int i, irq, ret;
-
-	halls = devm_gpiod_get_array(dev, "hall", GPIOD_IN);
-	if (IS_ERR(halls))
-		return dev_err_probe(dev, PTR_ERR(halls), "hall GPIOs\n");
-	pen->hall_gpios = halls;
-
-	for (i = 0; i < halls->ndescs; i++) {
-		irq = gpiod_to_irq(halls->desc[i]);
-		if (irq < 0)
-			return dev_err_probe(dev, irq, "hall%d irq\n", i);
-		ret = devm_request_threaded_irq(dev, irq, NULL, pen_hall_irq,
-						IRQF_ONESHOT |
-						IRQF_TRIGGER_RISING |
-						IRQF_TRIGGER_FALLING,
-						"tb520fu-pen-hall", pen);
-		if (ret)
-			return dev_err_probe(dev, ret, "hall%d request\n", i);
-	}
+	int ret;
 
 	idev = devm_input_allocate_device(dev);
 	if (!idev)
@@ -602,8 +613,27 @@ static int pen_setup_halls(struct tb_pen *pen)
 	if (ret)
 		return ret;
 	pen->idev = idev;
+	return 0;
+}
 
-	pen_hall_scan(pen);
+static int pen_request_hall_irqs(struct tb_pen *pen)
+{
+	struct device *dev = pen->dev;
+	struct gpio_descs *halls = pen->hall_gpios;
+	int i, irq, ret;
+
+	for (i = 0; i < halls->ndescs; i++) {
+		irq = gpiod_to_irq(halls->desc[i]);
+		if (irq < 0)
+			return dev_err_probe(dev, irq, "hall%d irq\n", i);
+		ret = devm_request_threaded_irq(dev, irq, NULL, pen_hall_irq,
+						IRQF_ONESHOT |
+						IRQF_TRIGGER_RISING |
+						IRQF_TRIGGER_FALLING,
+						"tb520fu-pen-hall", pen);
+		if (ret)
+			return dev_err_probe(dev, ret, "hall%d request\n", i);
+	}
 	return 0;
 }
 
@@ -628,7 +658,11 @@ static int pen_probe(struct platform_device *pdev)
 	if (IS_ERR(pen->enable))
 		return dev_err_probe(dev, PTR_ERR(pen->enable), "enable GPIO\n");
 
-	ret = pen_setup_halls(pen);
+	pen->hall_gpios = devm_gpiod_get_array(dev, "hall", GPIOD_IN);
+	if (IS_ERR(pen->hall_gpios))
+		return dev_err_probe(dev, PTR_ERR(pen->hall_gpios), "hall GPIOs\n");
+
+	ret = pen_setup_input(pen);
 	if (ret)
 		return ret;
 
@@ -637,39 +671,48 @@ static int pen_probe(struct platform_device *pdev)
 						  pen);
 	if (IS_ERR(pen->glink))
 		return PTR_ERR(pen->glink);
+
+	/*
+	 * Register teardown before enabling glink callbacks or Hall IRQs:
+	 * devm unwinds in LIFO order, so Hall IRQs are freed first, then
+	 * pen_devm_stop() sets stopping and cancels all works while glink
+	 * and idev are still live, before glink/idev/GPIOs/pen are released.
+	 */
+	ret = devm_add_action_or_reset(dev, pen_devm_stop, pen);
+	if (ret)
+		return ret;
+
 	pmic_glink_client_register(pen->glink);
 
+	ret = pen_request_hall_irqs(pen);
+	if (ret)
+		return ret;
+
+	pen_hall_scan(pen);
+
+	mutex_lock(&pen_instance_lock);
 	pen_instance = pen;
+	mutex_unlock(&pen_instance_lock);
+
 	dev_info(dev, "pen dock ready\n");
 	return 0;
 }
 
-static void pen_stop(struct platform_device *pdev)
+static void pen_shutdown(struct platform_device *pdev)
 {
 	struct tb_pen *pen = platform_get_drvdata(pdev);
-	unsigned long flags;
 
-	spin_lock_irqsave(&pen->ack_lock, flags);
-	pen->stopping = true;
-	spin_unlock_irqrestore(&pen->ack_lock, flags);
-	cancel_work_sync(&pen->dock_work);
-	cancel_delayed_work_sync(&pen->refresh_work);
-
-	mutex_lock(&pen->lock);
-	if (pen->tx_on) {
-		gpiod_set_value_cansleep(pen->enable, 0);
-		pen_request(pen, HQ_PROPERTY_SET, HQ_PEN_TX_ENABLE, 0, NULL);
-		pen->tx_on = false;
-	}
-	pen_forget(pen);
-	mutex_unlock(&pen->lock);
-	pen_publish(pen, false, false);
+	pen_quiesce(pen);
 }
 
 static void pen_remove(struct platform_device *pdev)
 {
-	pen_instance = NULL;
-	pen_stop(pdev);
+	struct tb_pen *pen = platform_get_drvdata(pdev);
+
+	mutex_lock(&pen_instance_lock);
+	if (pen_instance == pen)
+		pen_instance = NULL;
+	mutex_unlock(&pen_instance_lock);
 }
 
 static const struct of_device_id pen_of_match[] = {
@@ -681,7 +724,7 @@ MODULE_DEVICE_TABLE(of, pen_of_match);
 static struct platform_driver pen_driver = {
 	.probe = pen_probe,
 	.remove = pen_remove,
-	.shutdown = pen_stop,
+	.shutdown = pen_shutdown,
 	.driver = {
 		.name = PEN_NAME,
 		.of_match_table = pen_of_match,

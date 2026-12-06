@@ -163,9 +163,6 @@ int qcomtee_memobj_param_to_object(struct qcomtee_object **object,
 				   struct tee_param *param,
 				   struct tee_context *ctx);
 
-int qcomtee_memobj_from_phys(struct qcomtee_object **object, phys_addr_t paddr,
-			     size_t size);
-
 /* Reverse what qcomtee_memobj_param_to_object() does. */
 int qcomtee_memobj_param_from_object(struct tee_param *param,
 				     struct qcomtee_object *object,

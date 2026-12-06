@@ -296,6 +296,7 @@ void __init msm_dsi_register(void);
 void __exit msm_dsi_unregister(void);
 int msm_dsi_modeset_init(struct msm_dsi *msm_dsi, struct drm_device *dev,
 			 struct drm_encoder *encoder);
+void msm_dsi_connector_late_init(struct msm_dsi *msm_dsi);
 void msm_dsi_snapshot(struct msm_disp_state *disp_state, struct msm_dsi *msm_dsi);
 bool msm_dsi_is_cmd_mode(struct msm_dsi *msm_dsi);
 bool msm_dsi_is_bonded_dsi(struct msm_dsi *msm_dsi);
@@ -308,6 +309,8 @@ bool msm_dsi_manager_is_seamless_mode_switch(
 				const struct drm_display_mode *old_mode,
 				const struct drm_display_mode *new_mode);
 void msm_dsi_manager_disable_timing_db(struct drm_encoder *encoder);
+void msm_dsi_manager_pre_kickoff(struct drm_encoder *encoder);
+void msm_dsi_manager_post_kickoff(struct drm_encoder *encoder);
 bool msm_dsi_manager_mode_switch_failed(struct drm_encoder *encoder);
 #else
 static inline void __init msm_dsi_register(void)
@@ -321,6 +324,9 @@ static inline int msm_dsi_modeset_init(struct msm_dsi *msm_dsi,
 				       struct drm_encoder *encoder)
 {
 	return -EINVAL;
+}
+static inline void msm_dsi_connector_late_init(struct msm_dsi *msm_dsi)
+{
 }
 static inline void msm_dsi_snapshot(struct msm_disp_state *disp_state, struct msm_dsi *msm_dsi)
 {
@@ -362,6 +368,14 @@ static inline bool msm_dsi_manager_is_seamless_mode_switch(
 
 static inline void
 msm_dsi_manager_disable_timing_db(struct drm_encoder *encoder)
+{
+}
+
+static inline void msm_dsi_manager_pre_kickoff(struct drm_encoder *encoder)
+{
+}
+
+static inline void msm_dsi_manager_post_kickoff(struct drm_encoder *encoder)
 {
 }
 

@@ -40,6 +40,7 @@ struct msm_dsi {
 	const char *te_source;
 
 	struct drm_bridge *next_bridge;
+	struct drm_connector *connector;
 
 	struct device *phy_dev;
 	bool phy_enabled;
@@ -50,7 +51,7 @@ struct msm_dsi {
 /* dsi manager */
 int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 				   struct drm_encoder *encoder);
-int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg);
+int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg, unsigned int count);
 bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len);
 int msm_dsi_manager_register(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi);
@@ -69,17 +70,17 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
 int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
-					const struct mipi_dsi_msg *msg);
+			const struct mipi_dsi_msg *msg, unsigned int count);
+int msm_dsi_host_write_set(struct mipi_dsi_device *dsi, const u8 (*regs)[2],
+			   unsigned int count, bool lp);
 int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
+void msm_dsi_host_cmd_xfer_reinit(struct mipi_dsi_host *host);
+int msm_dsi_host_cmd_xfer_wait(struct mipi_dsi_host *host);
 void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host,
 					u32 dma_base, u32 len);
 int msm_dsi_host_enable(struct mipi_dsi_host *host);
 int msm_dsi_host_disable(struct mipi_dsi_host *host);
-bool msm_dsi_host_byte_clk_matches_mode(struct mipi_dsi_host *host,
-					bool is_bonded_dsi);
-int msm_dsi_host_reprogram(struct mipi_dsi_host *host, bool is_bonded_dsi,
-			   struct msm_dsi_phy *phy);
 void msm_dsi_host_enable_irq(struct mipi_dsi_host *host);
 void msm_dsi_host_disable_irq(struct mipi_dsi_host *host);
 int msm_dsi_host_power_on(struct mipi_dsi_host *host,
@@ -96,6 +97,8 @@ bool msm_dsi_host_is_seamless_mode_switch(
 				  bool is_bonded_dsi);
 int msm_dsi_host_update_timing(struct mipi_dsi_host *host,
 			       bool is_bonded_dsi);
+bool msm_dsi_host_timing_db_enabled(struct mipi_dsi_host *host);
+void msm_dsi_host_flush_timing(struct mipi_dsi_host *host);
 void msm_dsi_host_disable_timing_db(struct mipi_dsi_host *host);
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode);

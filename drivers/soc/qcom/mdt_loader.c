@@ -91,6 +91,9 @@ static ssize_t mdt_load_split_segment(void *ptr, const struct elf32_phdr *phdrs,
 
 	if (strlen(fw_name) < 4)
 		return -EINVAL;
+	/* "b%02d" is three bytes only for segment 0..99. */
+	if (segment >= 100)
+		return -EINVAL;
 
 	char *seg_name __free(kfree) = kstrdup(fw_name, GFP_KERNEL);
 	if (!seg_name)
@@ -123,6 +126,9 @@ static int mdt_load_split_bytes(void *ptr, size_t filesz, unsigned int segment,
 	ssize_t ret;
 
 	if (strlen(fw_name) < 4)
+		return -EINVAL;
+	/* "b%02d" is three bytes only for segment 0..99. */
+	if (segment >= 100)
 		return -EINVAL;
 
 	char *seg_name __free(kfree) = kstrdup(fw_name, GFP_KERNEL);
@@ -188,7 +194,7 @@ static bool mdt64_bins_are_split(const struct firmware *fw)
 		if (!phdrs[i].p_filesz)
 			continue;
 		if (phdrs[i].p_offset > fw->size ||
-		    phdrs[i].p_offset + phdrs[i].p_filesz > fw->size)
+		    phdrs[i].p_filesz > fw->size - phdrs[i].p_offset)
 			return true;
 	}
 
@@ -310,8 +316,8 @@ static bool qcom_mdt_bins_are_split(const struct firmware *fw)
 			continue;
 
 		seg_start = phdrs[i].p_offset;
-		seg_end = phdrs[i].p_offset + phdrs[i].p_filesz;
-		if (seg_start > fw->size || seg_end > fw->size)
+		seg_end = seg_start + (uint64_t)phdrs[i].p_filesz;
+		if (seg_end < seg_start || seg_start > fw->size || seg_end > fw->size)
 			return true;
 	}
 
@@ -681,7 +687,8 @@ int qcom_mdt_load_no_init(struct device *dev, const struct firmware *fw,
 
 		if (phdr->p_filesz && !is_split) {
 			/* Firmware is large enough to be non-split */
-			if (phdr->p_offset + phdr->p_filesz > fw->size) {
+			if (phdr->p_offset > fw->size ||
+			    phdr->p_filesz > fw->size - phdr->p_offset) {
 				dev_err(dev, "file %s segment %d would be truncated\n",
 					fw_name, i);
 				ret = -EINVAL;

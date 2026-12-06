@@ -264,21 +264,22 @@ int q6apm_send_cmd_sync(struct q6apm *apm, const struct gpr_pkt *pkt,
 }
 
 static int audioreach_graph_mgmt_cmd(struct audioreach_graph *graph, uint32_t opcode);
+static void q6apm_put_audioreach_graph(struct kref *ref);
 
 static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, uint32_t graph_id)
 {
 	struct audioreach_graph_info *info;
-	struct audioreach_graph *graph;
+	struct audioreach_graph *graph, *existing;
 	int id;
 
 	mutex_lock(&apm->lock);
 	graph = idr_find(&apm->graph_idr, graph_id);
+	if (graph)
+		kref_get(&graph->refcount);
 	mutex_unlock(&apm->lock);
 
-	if (graph) {
-		kref_get(&graph->refcount);
+	if (graph)
 		return graph;
-	}
 
 	info = idr_find(&apm->graph_info_idr, graph_id);
 
@@ -301,22 +302,32 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
 		return ERR_CAST(err);
 	}
 
+	kref_init(&graph->refcount);
+
 	mutex_lock(&apm->lock);
+	existing = idr_find(&apm->graph_idr, graph_id);
+	if (existing) {
+		kref_get(&existing->refcount);
+		mutex_unlock(&apm->lock);
+		kfree(graph->graph);
+		kfree(graph);
+		return existing;
+	}
 	id = idr_alloc(&apm->graph_idr, graph, graph_id, graph_id + 1, GFP_KERNEL);
 	if (id < 0) {
+		mutex_unlock(&apm->lock);
 		dev_err(apm->dev, "Unable to allocate graph id (%d)\n", graph_id);
 		kfree(graph->graph);
 		kfree(graph);
-		mutex_unlock(&apm->lock);
 		return ERR_PTR(id);
 	}
 	mutex_unlock(&apm->lock);
 
-	kref_init(&graph->refcount);
-
 	/*
 	 * A rejected open can leave the subgraph allocated in the DSP, so the
 	 * next open fails the same way. Close it and try again before giving up.
+	 * The graph is published only after kref_init. On failure, kref_put
+	 * removes it so a concurrent lookup cannot use a freed object.
 	 */
 	{
 		int attempt;
@@ -334,11 +345,7 @@ static struct audioreach_graph *q6apm_get_audioreach_graph(struct q6apm *apm, ui
 		}
 
 		dev_err(apm->dev, "DSP rejected graph %u: %d\n", graph_id, rc);
-		mutex_lock(&apm->lock);
-		idr_remove(&apm->graph_idr, graph_id);
-		mutex_unlock(&apm->lock);
-		kfree(graph->graph);
-		kfree(graph);
+		kref_put(&graph->refcount, q6apm_put_audioreach_graph);
 		return ERR_PTR(rc);
 	}
 }

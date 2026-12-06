@@ -1763,6 +1763,7 @@ retry:
 		set_async_flip(state);
 
 	if (arg->flags & DRM_MODE_ATOMIC_TEST_ONLY) {
+		state->test_only = true;
 		ret = drm_atomic_check_only(state);
 	} else if (arg->flags & DRM_MODE_ATOMIC_NONBLOCK) {
 		ret = drm_atomic_nonblocking_commit(state);

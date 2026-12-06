@@ -376,6 +376,15 @@ static int pm8xxx_rtc_read_time(struct device *dev, struct rtc_time *tm)
 	secs += rtc_dd->offset;
 	rtc_time64_to_tm(secs, tm);
 
+	/*
+	 * An unset PMK8350 counter reads back as 1971. Reject it here so
+	 * hctosys does not pull the system clock off the time userspace
+	 * restores. Other PMICs are left alone.
+	 */
+	if (tm->tm_year + 1900 < 2024 &&
+	    of_device_is_compatible(dev->of_node, "qcom,pmk8350-rtc"))
+		return -EINVAL;
+
 	dev_dbg(dev, "read time: %ptRd %ptRt (%u + %u)\n", tm, tm,
 			secs - rtc_dd->offset, rtc_dd->offset);
 	return 0;

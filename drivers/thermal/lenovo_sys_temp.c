@@ -32,7 +32,6 @@ struct lenovo_sys_temp_dev {
 	struct lenovo_sys_temp_sensor *sensor;
 	struct lenovo_sys_temp_sensor *listener;
 	struct delayed_work work;
-	bool listeners_ready;
 	bool missing_warned;
 };
 
@@ -128,34 +127,31 @@ static void lenovo_sys_temp_work(struct work_struct *work)
 		container_of(work, struct lenovo_sys_temp_dev, work.work);
 	int i, ret;
 
-	if (!sys->listeners_ready) {
-		sys->listeners_ready = true;
-		for (i = 0; i < sys->num_listeners; i++) {
-			sys->listener[i].tz_dev =
-				thermal_zone_get_zone_by_name(sys->listener[i].name);
-			if (IS_ERR(sys->listener[i].tz_dev)) {
-				sys->listeners_ready = false;
-				if (!sys->missing_warned)
-					dev_warn(sys->dev,
-						 "thermal zone %s is not registered yet\n",
-						 sys->listener[i].name);
-			}
-		}
-		if (!sys->listeners_ready) {
+	/*
+	 * thermal_zone_get_zone_by_name() does not take a reference, so the
+	 * pointer is used only for this read and is not cached.
+	 */
+	for (i = 0; i < sys->num_listeners; i++) {
+		struct thermal_zone_device *tz;
+
+		tz = thermal_zone_get_zone_by_name(sys->listener[i].name);
+		if (IS_ERR(tz)) {
+			if (!sys->missing_warned)
+				dev_warn(sys->dev,
+					 "thermal zone %s is not registered yet\n",
+					 sys->listener[i].name);
 			sys->missing_warned = true;
 			goto out;
 		}
-	}
 
-	for (i = 0; i < sys->num_listeners; i++) {
-		ret = thermal_zone_get_temp(sys->listener[i].tz_dev,
-					    &sys->listener[i].temp);
+		ret = thermal_zone_get_temp(tz, &sys->listener[i].temp);
 		if (ret) {
 			dev_dbg(sys->dev, "failed to read %s: %d\n",
 				sys->listener[i].name, ret);
 			goto out;
 		}
 	}
+	sys->missing_warned = false;
 
 	lenovo_sys_temp_compute(sys);
 

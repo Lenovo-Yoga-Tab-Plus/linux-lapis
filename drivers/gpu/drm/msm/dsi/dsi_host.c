@@ -1327,7 +1327,7 @@ void dsi_tx_buf_put_6g(struct msm_dsi_host *msm_host)
  * prepare cmd buffer to be txed
  */
 static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
-			   const struct mipi_dsi_msg *msg)
+			   const struct mipi_dsi_msg *msg, int offset, bool last)
 {
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	struct mipi_dsi_packet packet;
@@ -1342,7 +1342,7 @@ static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
 	}
 	len = (packet.size + 3) & (~0x3);
 
-	if (len > msm_host->tx_size) {
+	if (len > msm_host->tx_size - offset) {
 		pr_err("%s: packet size is too big\n", __func__);
 		return -EINVAL;
 	}
@@ -1355,10 +1355,11 @@ static int dsi_cmd_dma_add(struct msm_dsi_host *msm_host,
 	}
 
 	/* MSM specific command format in memory */
+	data += offset;
 	data[0] = packet.header[1];
 	data[1] = packet.header[2];
 	data[2] = packet.header[0];
-	data[3] = BIT(7); /* Last packet */
+	data[3] = last ? BIT(7) : 0;
 	if (mipi_dsi_packet_format_is_long(msg->type))
 		data[3] |= BIT(6);
 	if (msg->rx_buf && msg->rx_len)
@@ -1527,17 +1528,18 @@ static int dsi_cmd_dma_rx(struct msm_dsi_host *msm_host,
 }
 
 static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
-				const struct mipi_dsi_msg *msg)
+			   const struct mipi_dsi_msg *msg, unsigned int count)
 {
-	int len, ret;
+	unsigned int i;
+	int len = 0, ret;
 	int bllp_len = msm_host->mode->hdisplay *
 			mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8;
 
-	len = dsi_cmd_dma_add(msm_host, msg);
-	if (len < 0) {
-		pr_err("%s: failed to add cmd type = 0x%x\n",
-			__func__,  msg->type);
-		return len;
+	for (i = 0; i < count; i++) {
+		ret = dsi_cmd_dma_add(msm_host, &msg[i], len, i + 1 == count);
+		if (ret < 0)
+			return ret;
+		len += ret;
 	}
 
 	/*
@@ -1785,7 +1787,7 @@ static ssize_t dsi_host_transfer(struct mipi_dsi_host *host,
 		return -EINVAL;
 
 	mutex_lock(&msm_host->cmd_mutex);
-	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg);
+	ret = msm_dsi_manager_cmd_xfer(msm_host->id, msg, 1);
 	mutex_unlock(&msm_host->cmd_mutex);
 
 	return ret;
@@ -1796,6 +1798,39 @@ static const struct mipi_dsi_host_ops dsi_host_ops = {
 	.detach = dsi_host_detach,
 	.transfer = dsi_host_transfer,
 };
+
+int msm_dsi_host_write_set(struct mipi_dsi_device *dsi, const u8 (*regs)[2],
+			   unsigned int count, bool lp)
+{
+	struct mipi_dsi_msg msgs[16] = {};
+	struct msm_dsi_host *host;
+	unsigned int i;
+	int ret;
+
+	if (!dsi || dsi->host->ops != &dsi_host_ops || !regs ||
+	    !count || count > ARRAY_SIZE(msgs))
+		return -EINVAL;
+
+	host = to_msm_dsi_host(dsi->host);
+	for (i = 0; i < count; i++) {
+		msgs[i].channel = dsi->channel;
+		msgs[i].type = MIPI_DSI_DCS_LONG_WRITE;
+		msgs[i].flags = lp ? MIPI_DSI_MSG_USE_LPM : 0;
+		msgs[i].tx_buf = regs[i];
+		msgs[i].tx_len = sizeof(regs[i]);
+	}
+
+	mutex_lock(&host->dev_mutex);
+	if (!host->power_on) {
+		mutex_unlock(&host->dev_mutex);
+		return -EIO;
+	}
+	mutex_lock(&host->cmd_mutex);
+	ret = msm_dsi_manager_cmd_xfer(host->id, msgs, count);
+	mutex_unlock(&host->cmd_mutex);
+	mutex_unlock(&host->dev_mutex);
+	return ret < 0 ? ret : 0;
+}
 
 /*
  * List of supported physical to logical lane mappings.
@@ -2237,11 +2272,11 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 }
 
 int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
-				const struct mipi_dsi_msg *msg)
+			const struct mipi_dsi_msg *msg, unsigned int count)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
-	return dsi_cmds2buf_tx(msm_host, msg);
+	return dsi_cmds2buf_tx(msm_host, msg, count);
 }
 
 int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
@@ -2283,7 +2318,7 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 		DBG("rlen=%d pkt_size=%d rx_byte=%d",
 			rlen, pkt_size, rx_byte);
 
-		ret = dsi_cmds2buf_tx(msm_host, &max_pkt_size_msg);
+		ret = dsi_cmds2buf_tx(msm_host, &max_pkt_size_msg, 1);
 		if (ret < 2) {
 			pr_err("%s: Set max pkt size failed, %d\n",
 				__func__, ret);
@@ -2300,7 +2335,7 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 			wmb(); /* release cleared status before transfer */
 		}
 
-		ret = dsi_cmds2buf_tx(msm_host, msg);
+		ret = dsi_cmds2buf_tx(msm_host, msg, 1);
 		if (ret < 0) {
 			pr_err("%s: Read cmd Tx failed, %d\n", __func__, ret);
 			return ret;
@@ -2382,6 +2417,29 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 	return ret;
 }
 
+void msm_dsi_host_cmd_xfer_reinit(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	reinit_completion(&msm_host->dma_comp);
+}
+
+int msm_dsi_host_cmd_xfer_wait(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	unsigned long ret;
+
+	ret = wait_for_completion_timeout(&msm_host->dma_comp,
+					  msecs_to_jiffies(200));
+	if (!ret) {
+		pr_err("%s: synced host%d cmd dma timed out\n",
+		       __func__, msm_host->id);
+		return -ETIMEDOUT;
+	}
+
+	return 0;
+}
+
 void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host, u32 dma_base,
 				  u32 len)
 {
@@ -2453,53 +2511,6 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	disable_irq(msm_host->irq);
-}
-
-static bool dsi_clk_rates_match(long old_rate, long new_rate);
-
-bool msm_dsi_host_byte_clk_matches_mode(struct mipi_dsi_host *host,
-					bool is_bonded_dsi)
-{
-	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-	unsigned long want, have;
-	bool match = false;
-
-	mutex_lock(&msm_host->dev_mutex);
-	if (!msm_host->power_on || !msm_host->mode || !msm_host->byte_clk)
-		goto out;
-
-	/*
-	 * set_display_mode() has already stored the new mode. The PLL is
-	 * still running at the previous rate. A match means the refresh
-	 * change is porches only and the PHY does not have to relock.
-	 */
-	want = dsi_byte_clk_get_rate(host, is_bonded_dsi, msm_host->mode);
-	have = clk_get_rate(msm_host->byte_clk);
-	match = dsi_clk_rates_match(have, want);
-
-out:
-	mutex_unlock(&msm_host->dev_mutex);
-	return match;
-}
-
-int msm_dsi_host_reprogram(struct mipi_dsi_host *host, bool is_bonded_dsi,
-			   struct msm_dsi_phy *phy)
-{
-	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-	int ret = 0;
-
-	mutex_lock(&msm_host->dev_mutex);
-	if (!msm_host->power_on || !msm_host->mode || !phy) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	dsi_timing_setup(msm_host, is_bonded_dsi);
-	dsi_ctrl_enable(msm_host, &phy->timing.shared_timings, phy);
-
-out:
-	mutex_unlock(&msm_host->dev_mutex);
-	return ret;
 }
 
 int msm_dsi_host_enable(struct mipi_dsi_host *host)
@@ -2761,13 +2772,38 @@ int msm_dsi_host_update_timing(struct mipi_dsi_host *host,
 	}
 
 	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, DSI_TIMING_DB_MODE_EN);
+	wmb(); /* Enable timing double-buffer before writing shadow porches. */
 	msm_host->timing_db_enabled = true;
 	dsi_timing_setup(msm_host, is_bonded_dsi);
+	/* Caihong: shadow timing only. DB is cleared after the CTL flush. */
 	wmb(); /* Ensure timing DB and shadow timing registers are committed. */
 
 out:
 	mutex_unlock(&msm_host->dev_mutex);
 	return ret;
+}
+
+bool msm_dsi_host_timing_db_enabled(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	bool enabled;
+
+	mutex_lock(&msm_host->dev_mutex);
+	enabled = msm_host->power_on && msm_host->timing_db_enabled;
+	mutex_unlock(&msm_host->dev_mutex);
+	return enabled;
+}
+
+void msm_dsi_host_flush_timing(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	mutex_lock(&msm_host->dev_mutex);
+	if (msm_host->power_on && msm_host->timing_db_enabled) {
+		dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
+		wmb(); /* Latch shadow porches into the timing double-buffer. */
+	}
+	mutex_unlock(&msm_host->dev_mutex);
 }
 
 void msm_dsi_host_disable_timing_db(struct mipi_dsi_host *host)

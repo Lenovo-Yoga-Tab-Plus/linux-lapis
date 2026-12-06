@@ -1161,6 +1161,7 @@ properties:
       - items:
           - enum:
               - ayaneo,pocket-s2
+              - lenovo,tb520fu
               - qcom,sm8650-hdk
               - qcom,sm8650-mtp
               - qcom,sm8650-qrd

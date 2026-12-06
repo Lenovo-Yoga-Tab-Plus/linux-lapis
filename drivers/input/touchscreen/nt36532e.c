@@ -80,7 +80,9 @@ struct nt36532e {
 	struct drm_panel_follower panel_follower;
 	struct work_struct resume_work;
 	struct work_struct pen_rate_work;
+	struct delayed_work pen_detect_work;
 	bool pen_wants_rate;
+	bool pen_detect_pending;
 	const struct firmware *fw;
 	bool panel_ready, suspended, detected;
 	u64 starts, start_failures, stops;
@@ -658,6 +660,9 @@ static void nvt_report_pen(struct nt36532e *ts, const u8 *d)
 	if (ts->pen_prop.swap_x_y)
 		swap(tilt_x, tilt_y);
 	ts->pen_reports++;
+	/* Coordinates mean the DETECT was real. Do not time it out as a leave. */
+	ts->pen_detect_pending = false;
+	cancel_delayed_work(&ts->pen_detect_work);
 	ts->pen_x = x;
 	ts->pen_y = y;
 	ts->pen_pressure = min_t(u32, pressure, ts->pen_max_pressure);
@@ -774,6 +779,24 @@ static void nvt_report_touch(struct nt36532e *ts, const u8 *d)
 	input_sync(ts->input);
 }
 
+static void nvt_pen_detect_timeout(struct work_struct *work)
+{
+	struct nt36532e *ts = container_of(work, struct nt36532e,
+					   pen_detect_work.work);
+	bool notify = false;
+
+	mutex_lock(&ts->lock);
+	if (ts->pen_detect_pending) {
+		ts->pen_detect_pending = false;
+		ts->pen_wants_rate = false;
+		ts->fw_pen_state = 0;
+		notify = !ts->suspended && ts->panel_ready;
+	}
+	mutex_unlock(&ts->lock);
+	if (notify)
+		schedule_work(&ts->pen_rate_work);
+}
+
 static void nvt_pen_rate_work(struct work_struct *work)
 {
 	struct nt36532e *ts = container_of(work, struct nt36532e, pen_rate_work);
@@ -781,6 +804,10 @@ static void nvt_pen_rate_work(struct work_struct *work)
 	bool present;
 
 	mutex_lock(&ts->lock);
+	if (ts->suspended || !ts->panel_ready) {
+		mutex_unlock(&ts->lock);
+		return;
+	}
 	present = ts->pen_wants_rate;
 	panel = ts->panel_follower.panel;
 	mutex_unlock(&ts->lock);
@@ -805,14 +832,25 @@ static bool nvt_stylus_state(struct nt36532e *ts, const u8 *d)
 	case NVT_STYLUS_DETECT:
 		ts->stylus_detects++;
 		kobject_uevent_env(&ts->spi->dev.kobj, KOBJ_CHANGE, envp);
+		/*
+		 * DETECT with no later ENTER or coordinates used to pin 120 Hz.
+		 * A 2.5 s timeout is treated as a leave.
+		 */
+		ts->pen_detect_pending = true;
+		mod_delayed_work(system_wq, &ts->pen_detect_work,
+				 msecs_to_jiffies(2500));
 		break;
 	case NVT_STYLUS_ENTER:
 		ts->stylus_enters++;
 		ts->fw_pen_state = 1;
+		ts->pen_detect_pending = false;
+		cancel_delayed_work(&ts->pen_detect_work);
 		break;
 	case NVT_STYLUS_LEAVE:
 		ts->stylus_leaves++;
 		ts->fw_pen_state = 0;
+		ts->pen_detect_pending = false;
+		cancel_delayed_work(&ts->pen_detect_work);
 		break;
 	default:
 		return true;
@@ -848,8 +886,9 @@ static void nvt_process_event(struct nt36532e *ts)
 		ts->checksum_errors++;
 		if (ts->checksum_errors <= 3)
 			dev_warn(&ts->spi->dev,
-				 "touch checksum mismatch: %8ph ... %02x\n",
-				 d + 1, d[NVT_POINT_CSUM_INDEX]);
+				 "lapis-sw: touch checksum mismatch n=%llu %8ph ... %02x\n",
+				 ts->checksum_errors, d + 1,
+				 d[NVT_POINT_CSUM_INDEX]);
 	}
 	/* The touch and pen packets have independent checksums in the vendor path. */
 	if (ts->pen_support)
@@ -877,6 +916,8 @@ static void nvt_start_events(struct nt36532e *ts)
 	enable_irq(ts->spi->irq);
 	ts->irq_enabled = true;
 	nvt_process_event(ts);
+	dev_dbg(&ts->spi->dev, "lapis-sw: touch first event %16ph\n",
+		ts->last_event);
 }
 
 static ssize_t touch_stats_show(struct device *dev,
@@ -1001,8 +1042,9 @@ static void nvt_pen_uplink_pressure(struct nt36532e *ts, u8 uplink)
 {
 	if (!ts->pen || !ts->pen->absinfo)
 		return;
-	ts->pen->absinfo[ABS_PRESSURE].maximum =
-		uplink ? 8191 : ts->pen_max_pressure;
+	/* Reports are clamped to pen_max_pressure. Advertise that range. */
+	ts->pen->absinfo[ABS_PRESSURE].maximum = ts->pen_max_pressure;
+	(void)uplink;
 }
 
 static ssize_t pen_uplink_show(struct device *dev, struct device_attribute *attr,
@@ -1351,6 +1393,9 @@ static void nvt_stop_events(struct nt36532e *ts)
 {
 	u8 cmd[2] = { NVT_EVENT_HOST_CMD, NVT_CMD_SLEEP };
 
+	ts->pen_wants_rate = false;
+	ts->pen_detect_pending = false;
+	cancel_delayed_work(&ts->pen_detect_work);
 	if (!ts->irq_enabled)
 		return;
 	/* A pending IRQ thread takes the mutex and sees irq_enabled=false. */
@@ -1379,6 +1424,13 @@ static void nvt_resume_work(struct work_struct *work)
 	/* Panel and SPI-parent resume may run in either order. Both must finish. */
 	if (ts->suspended || !ts->panel_ready || ts->irq_enabled)
 		goto out;
+
+	/*
+	 * The 144 Hz page leaves the firmware that was loaded for 120 Hz
+	 * returning 0xfd. Re-arming the IRQ is not enough: the controller
+	 * has to load firmware again after that page change.
+	 */
+	ts->checksum_errors = 0;
 	ts->starts++;
 	ts->pen_vibrator = -1;
 	ts->fw_pen_state = 0;
@@ -1463,7 +1515,9 @@ static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
 	ts->panel_ready = false;
 	nvt_stop_events(ts);
 	mutex_unlock(&ts->lock);
+	cancel_delayed_work_sync(&ts->pen_detect_work);
 	cancel_work_sync(&ts->resume_work);
+	cancel_work_sync(&ts->pen_rate_work);
 	return 0;
 }
 
@@ -1480,6 +1534,7 @@ static void nvt_quiesce(void *data)
 	ts->suspended = true;
 	nvt_stop_events(ts);
 	mutex_unlock(&ts->lock);
+	cancel_delayed_work_sync(&ts->pen_detect_work);
 	cancel_work_sync(&ts->resume_work);
 	cancel_work_sync(&ts->pen_rate_work);
 }
@@ -1503,6 +1558,7 @@ static int nt36532e_probe(struct spi_device *spi)
 	mutex_init(&ts->lock);
 	INIT_WORK(&ts->resume_work, nvt_resume_work);
 	INIT_WORK(&ts->pen_rate_work, nvt_pen_rate_work);
+	INIT_DELAYED_WORK(&ts->pen_detect_work, nvt_pen_detect_timeout);
 	spi_set_drvdata(spi, ts);
 	ts->xfer_size = NVT_XFER_LEN + 2;
 	ts->tx = devm_kmalloc(&spi->dev, ts->xfer_size, GFP_KERNEL);

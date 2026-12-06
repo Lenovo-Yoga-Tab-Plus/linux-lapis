@@ -6,6 +6,7 @@
  */
 
 #include <linux/backlight.h>
+#include <linux/ktz8866.h>
 #include <linux/bitfield.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
@@ -158,31 +159,45 @@ static void bl_ic_ktz8866_hw_en(bool enable)
 	mdelay(1);
 }
 
-static void bl_ic_ktz8866_set_lcd_bias_by_gpio(bool enable)
+static void ktz8866_bias_program(struct ktz8866 *ktz)
 {
-	int val = enable ? 1 : 0;
+	void (*wr)(unsigned int reg, unsigned int val) =
+		ktz->bias_primary_only ? ktz8866_ic_write_byte_single :
+					 ktz8866_ic_write_byte_dual;
 
-	if (enable) {
-		void (*wr)(unsigned int reg, unsigned int val) =
-			priv->bias_primary_only ? ktz8866_ic_write_byte_single :
-						  ktz8866_ic_write_byte_dual;
-
-		/* LCD Bias Power registers */
-		wr(LCD_BOOST_CFG, priv->boost_cfg);
-		wr(OUTP_CFG, priv->outp_cfg);
-		wr(OUTN_CFG, priv->outn_cfg);
-		wr(LCD_BIAS_CFG1, LCD_BIAS_EN);	/* Enable OUTP/OUTN */
-		mdelay(1);
-	}
-
-	/* ENP: Enable pin for positive power (OUTP) */
-	gpiod_set_value_cansleep(priv->enp_gpio, val);
-
-	mdelay(1);
-
-	/* ENN: Enable pin for negative power (OUTN) */
-	gpiod_set_value_cansleep(priv->enn_gpio, val);
+	wr(LCD_BOOST_CFG, ktz->boost_cfg);
+	wr(OUTP_CFG, ktz->outp_cfg);
+	wr(OUTN_CFG, ktz->outn_cfg);
+	wr(LCD_BIAS_CFG1, LCD_BIAS_EN);
 }
+
+/*
+ * Stock lapis: ENP, 5 ms, ENN on the way up. ENN, 5 ms, ENP, 5 ms on the
+ * way down. A missing device leaves the rails alone so other panels probe.
+ */
+void ktz8866_bias_enable(void)
+{
+	if (!priv)
+		return;
+
+	ktz8866_bias_program(priv);
+	gpiod_set_value_cansleep(priv->enp_gpio, 1);
+	msleep(5);
+	gpiod_set_value_cansleep(priv->enn_gpio, 1);
+}
+EXPORT_SYMBOL_GPL(ktz8866_bias_enable);
+
+void ktz8866_bias_disable(void)
+{
+	if (!priv)
+		return;
+
+	gpiod_set_value_cansleep(priv->enn_gpio, 0);
+	msleep(5);
+	gpiod_set_value_cansleep(priv->enp_gpio, 0);
+	msleep(5);
+}
+EXPORT_SYMBOL_GPL(ktz8866_bias_disable);
 
 static unsigned int ktz8866_hbm_effective(struct ktz8866 *ktz)
 {
@@ -307,10 +322,24 @@ static const struct backlight_ops ktz8866_backlight_ops = {
 	.update_status = ktz8866_backlight_update_status,
 };
 
-static void ktz8866_init(struct ktz8866 *ktz)
+static void ktz8866_priv_drop(void *data)
+{
+	if (priv == data)
+		priv = NULL;
+}
+
+static void ktz8866_init(void)
 {
 	bl_ic_ktz8866_hw_en(true);
-	bl_ic_ktz8866_set_lcd_bias_by_gpio(true);
+	ktz8866_bias_enable();
+}
+
+static void ktz8866_slave_drop(void *data)
+{
+	struct ktz8866_slave *slave = data;
+
+	regmap_exit(slave->regmap);
+	put_device(&slave->client->dev);
 }
 
 static int ktz8866_slave_register(struct ktz8866 *ktz)
@@ -319,6 +348,7 @@ static int ktz8866_slave_register(struct ktz8866 *ktz)
 	struct ktz8866_slave *slave;
 	struct i2c_client *client;
 	struct device_node *np;
+	int ret;
 
 	np = of_parse_phandle(dev->of_node, "secondary", 0);
 	if (!np)
@@ -335,16 +365,28 @@ static int ktz8866_slave_register(struct ktz8866 *ktz)
 		return -EPROBE_DEFER;
 
 	slave = devm_kzalloc(dev, sizeof(*slave), GFP_KERNEL);
-	if (!slave)
+	if (!slave) {
+		put_device(&client->dev);
 		return -ENOMEM;
+	}
 
 	slave->client = client;
 	slave->regmap = regmap_init_i2c(client, &ktz8866_regmap_config);
-	if (IS_ERR(slave->regmap))
-		return dev_err_probe(&client->dev, PTR_ERR(slave->regmap),
-				     "failed to init regmap\n");
+	if (IS_ERR(slave->regmap)) {
+		int err = PTR_ERR(slave->regmap);
 
-	put_device(&client->dev);
+		put_device(&client->dev);
+		return dev_err_probe(&client->dev, err,
+				     "failed to init regmap\n");
+	}
+
+	/*
+	 * Registered before the backlight and the cooling device, so devm
+	 * drops the regmap after those unregister.
+	 */
+	ret = devm_add_action_or_reset(dev, ktz8866_slave_drop, slave);
+	if (ret)
+		return ret;
 
 	ktz->slave = slave;
 
@@ -653,7 +695,10 @@ static int ktz8866_probe(struct i2c_client *client)
 		return dev_err_probe(&client->dev, ret, "hbm attribute\n");
 
 	priv = ktz;
-	ktz8866_init(ktz);
+	ret = devm_add_action_or_reset(&client->dev, ktz8866_priv_drop, ktz);
+	if (ret)
+		return ret;
+	ktz8866_init();
 	ktz8866_hbm_init_from_hw(ktz);
 
 	if (ktz->num_hbm_levels > 0) {
@@ -676,13 +721,9 @@ static int ktz8866_probe(struct i2c_client *client)
 static void ktz8866_remove(struct i2c_client *client)
 {
 	struct backlight_device *bd = i2c_get_clientdata(client);
-	struct ktz8866 *ktz = bl_get_data(bd);
 
 	bd->props.brightness = 0;
 	backlight_update_status(bd);
-
-	if (ktz->slave)
-		regmap_exit(ktz->slave->regmap);
 }
 
 static const struct i2c_device_id ktz8866_ids[] = {

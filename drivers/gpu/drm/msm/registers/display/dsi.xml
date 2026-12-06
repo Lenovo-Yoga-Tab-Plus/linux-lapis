@@ -362,7 +362,14 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
 		<bitfield name="COUNT" low="16" high="23" type="uint"/>
 		<bitfield name="CLR" pos="0" type="boolean"/>
 	</reg32>
-	<reg32 offset="0x001e8" name="TIMING_DB_MODE">
+	<!--
+	  dsi_host.c shifts ctrl_base by DSI_6G_REG_SHIFT (+4), so every
+	  6G register offset in this XML is hardware_offset - 4:
+	    DSI_DSI_TIMING_FLUSH   = HW 0x01e4 -> 0x001e0
+	    DSI_DSI_TIMING_DB_MODE = HW 0x01e8 -> 0x001e4
+	-->
+	<reg32 offset="0x001e0" name="TIMING_FLUSH"/>
+	<reg32 offset="0x001e4" name="TIMING_DB_MODE">
 		<bitfield name="EN" pos="0" type="boolean"/>
 	</reg32>
 	<reg32 offset="0x001f0" name="VERSION">

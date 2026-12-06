@@ -140,6 +140,8 @@ static int ps5169_configure(struct ps5169 *ps)
 
 	switch (ps->mode) {
 	case TYPEC_STATE_SAFE:
+		return ps5169_apply(ps, ps5169_usb_remove_seq,
+				    ARRAY_SIZE(ps5169_usb_remove_seq));
 	case TYPEC_STATE_USB:
 		if (ps->orientation == TYPEC_ORIENTATION_NONE)
 			return ps5169_apply(ps, ps5169_usb_remove_seq,

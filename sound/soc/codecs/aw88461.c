@@ -340,40 +340,29 @@ static int aw88461_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
 	return 0;
 }
 
-static int aw88461_trigger(struct snd_pcm_substream *substream, int cmd,
-			   struct snd_soc_dai *dai)
+static int aw88461_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 {
 	struct aw88461 *aw = snd_soc_component_get_drvdata(dai->component);
 
-	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
 
-	switch (cmd) {
-	case SNDRV_PCM_TRIGGER_START:
-	case SNDRV_PCM_TRIGGER_RESUME:
-	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		mutex_lock(&aw->lock);
-		aw88461_start(aw);
-		mutex_unlock(&aw->lock);
-		break;
-	case SNDRV_PCM_TRIGGER_STOP:
-	case SNDRV_PCM_TRIGGER_SUSPEND:
-	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		mutex_lock(&aw->lock);
+	/*
+	 * Start and stop sleep on I2C. mute_stream may sleep; trigger may not.
+	 */
+	mutex_lock(&aw->lock);
+	if (mute)
 		aw88461_dev_stop(aw);
-		mutex_unlock(&aw->lock);
-		break;
-	default:
-		return -EINVAL;
-	}
-
+	else
+		aw88461_start(aw);
+	mutex_unlock(&aw->lock);
 	return 0;
 }
 
 static const struct snd_soc_dai_ops aw88461_dai_ops = {
 	.set_fmt = aw88461_set_fmt,
 	.set_tdm_slot = aw88461_set_tdm_slot,
-	.trigger = aw88461_trigger,
+	.mute_stream = aw88461_mute_stream,
 };
 
 static struct snd_soc_dai_driver aw88461_dai[] = {

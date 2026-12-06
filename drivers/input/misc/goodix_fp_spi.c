@@ -11,6 +11,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
@@ -92,6 +93,7 @@ struct gf_ioc_chip_info {
 #define GF_IOC_REMOVE _IO(GF_IOC_MAGIC, 12)
 #define GF_IOC_CHIP_INFO _IOW(GF_IOC_MAGIC, 13, struct gf_ioc_chip_info)
 #define GF_IOC_NAV_EVENT _IOW(GF_IOC_MAGIC, 14, enum gf_nav_event)
+#define GF_IOC_REGISTER_NL _IOW(GF_IOC_MAGIC, 15, u32)
 
 #define GF_KEY_INPUT_HOME KEY_HOME
 #define GF_KEY_INPUT_MENU KEY_MENU
@@ -122,6 +124,7 @@ struct gf_dev {
 	struct kref kref;
 	bool opened;
 	bool irq_enabled;
+	bool irq_wake;
 	bool device_available;
 	bool key_down;
 	bool removed;
@@ -186,11 +189,15 @@ static void gf_nl_data_ready(struct sk_buff *skb)
 {
 	struct nlmsghdr *nlh;
 
-	if (skb->len >= nlmsg_total_size(0)) {
-		nlh = nlmsg_hdr(skb);
-		nl_pid = nlh->nlmsg_pid;
-		pr_debug("HAL netlink pid %u registered\n", nl_pid);
-	}
+	if (!netlink_capable(skb, CAP_SYS_ADMIN))
+		return;
+
+	if (skb->len < nlmsg_total_size(0))
+		return;
+
+	nlh = nlmsg_hdr(skb);
+	nl_pid = nlh->nlmsg_pid;
+	pr_debug("HAL netlink pid %u registered\n", nl_pid);
 }
 
 static int gf_netlink_init(void)
@@ -348,7 +355,10 @@ static void gf_shutdown_open_locked(struct gf_dev *gf_dev)
 	gpiod_set_value_cansleep(gf_dev->reset_gpiod, 1);
 	if (gf_dev->irq_enabled)
 		gf_disable_irq(gf_dev);
-	disable_irq_wake(gf_dev->irq);
+	if (gf_dev->irq_wake) {
+		disable_irq_wake(gf_dev->irq);
+		gf_dev->irq_wake = false;
+	}
 	free_irq(gf_dev->irq, gf_dev);
 	gf_dev->irq_enabled = false;
 	gf_dev->device_available = false;
@@ -464,6 +474,22 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		gf_dev->device_available = false;
 		break;
 
+	case GF_IOC_REGISTER_NL: {
+		u32 pid;
+
+		/*
+		 * The process that opened /dev/goodix_fp may bind the netlink
+		 * port without CAP_SYS_ADMIN. Arbitrary netlink senders cannot.
+		 */
+		if (copy_from_user(&pid, (void __user *)arg, sizeof(pid))) {
+			retval = -EFAULT;
+			break;
+		}
+		nl_pid = pid;
+		dev_dbg(gf_dev->dev, "netlink pid %u bound via ioctl\n", pid);
+		break;
+	}
+
 	case GF_IOC_CHIP_INFO:
 		if (copy_from_user(&info, (void __user *)arg, sizeof(info))) {
 			retval = -EFAULT;
@@ -522,7 +548,8 @@ static int gf_open(struct inode *inode, struct file *filp)
 	gpiod_set_value_cansleep(gf_dev->reset_gpiod, 1);
 
 	rc = request_threaded_irq(gf_dev->irq, NULL, gf_irq,
-				  IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+				  IRQF_TRIGGER_RISING | IRQF_ONESHOT |
+				  IRQF_NO_AUTOEN,
 				  "gf", gf_dev);
 	if (rc) {
 		dev_err(gf_dev->dev, "failed to request IRQ %d: %d\n",
@@ -530,9 +557,14 @@ static int gf_open(struct inode *inode, struct file *filp)
 		goto err_vdd;
 	}
 
-	enable_irq_wake(gf_dev->irq);
-	gf_dev->irq_enabled = true;
-	gf_disable_irq(gf_dev);
+	gf_dev->irq_enabled = false;
+	rc = enable_irq_wake(gf_dev->irq);
+	if (rc) {
+		dev_warn(gf_dev->dev, "enable_irq_wake failed: %d\n", rc);
+		gf_dev->irq_wake = false;
+	} else {
+		gf_dev->irq_wake = true;
+	}
 
 	gf_dev->opened = true;
 	filp->private_data = gf_dev;

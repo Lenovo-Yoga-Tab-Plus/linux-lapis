@@ -9,6 +9,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 
@@ -17,36 +18,51 @@
 #define WL2868C_LDO_ENABLE		0x0e
 #define WL2868C_SYS_ENABLE		BIT(7)
 
+struct wl2868c {
+	struct mutex lock;
+};
+
 static int wl2868c_enable(struct regulator_dev *rdev)
 {
+	struct wl2868c *chip = rdev_get_drvdata(rdev);
+	int ret;
+
 	/*
 	 * SYS_EN is the master enable of the chip: no output comes up unless
-	 * it is set together with the per-LDO bit.
+	 * it is set together with the per-LDO bit. The bit is shared, so
+	 * enable and disable of every LDO take the same lock.
 	 */
-	return regmap_update_bits(rdev->regmap, WL2868C_LDO_ENABLE,
-				  WL2868C_SYS_ENABLE | rdev->desc->enable_mask,
-				  WL2868C_SYS_ENABLE | rdev->desc->enable_mask);
+	mutex_lock(&chip->lock);
+	ret = regmap_update_bits(rdev->regmap, WL2868C_LDO_ENABLE,
+				 WL2868C_SYS_ENABLE | rdev->desc->enable_mask,
+				 WL2868C_SYS_ENABLE | rdev->desc->enable_mask);
+	mutex_unlock(&chip->lock);
+	return ret;
 }
 
 static int wl2868c_disable(struct regulator_dev *rdev)
 {
+	struct wl2868c *chip = rdev_get_drvdata(rdev);
 	unsigned int value;
 	int ret;
 
+	mutex_lock(&chip->lock);
 	ret = regmap_update_bits(rdev->regmap, WL2868C_LDO_ENABLE,
 				 rdev->desc->enable_mask, 0);
 	if (ret)
-		return ret;
+		goto out;
 
 	ret = regmap_read(rdev->regmap, WL2868C_LDO_ENABLE, &value);
 	if (ret)
-		return ret;
+		goto out;
 
 	/* Drop the chip master enable once every LDO is off. */
 	if (!(value & 0x7f))
-		return regmap_update_bits(rdev->regmap, WL2868C_LDO_ENABLE,
-					  WL2868C_SYS_ENABLE, 0);
-	return 0;
+		ret = regmap_update_bits(rdev->regmap, WL2868C_LDO_ENABLE,
+					 WL2868C_SYS_ENABLE, 0);
+out:
+	mutex_unlock(&chip->lock);
+	return ret;
 }
 
 static int wl2868c_is_enabled(struct regulator_dev *rdev)
@@ -122,8 +138,15 @@ static int wl2868c_probe(struct i2c_client *client)
 	struct regulator_config config = { .dev = dev };
 	struct regulator_dev *rdev;
 	struct gpio_desc *reset;
+	struct wl2868c *chip;
 	unsigned int id;
 	int ret, i;
+
+	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
+	if (!chip)
+		return -ENOMEM;
+	mutex_init(&chip->lock);
+	config.driver_data = chip;
 
 	reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(reset))

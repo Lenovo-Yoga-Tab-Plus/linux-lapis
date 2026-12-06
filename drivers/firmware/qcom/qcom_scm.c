@@ -2478,30 +2478,6 @@ static int qcom_scm_qseecom_get_version(u32 *version)
 	return 0;
 }
 
-int qcom_scm_qseecom_dbg_call(u32 owner, u32 svc, u32 cmd, u32 arginfo,
-			      const u64 *args, u64 *result)
-{
-	struct qcom_scm_desc desc = {};
-	struct qcom_scm_qseecom_resp res = {};
-	int ret, i;
-
-	desc.owner = owner;
-	desc.svc = svc;
-	desc.cmd = cmd;
-	desc.arginfo = arginfo;
-	for (i = 0; i < 4; i++)
-		desc.args[i] = args[i];
-
-	ret = qcom_scm_qseecom_call(&desc, &res);
-
-	result[0] = res.result;
-	result[1] = res.resp_type;
-	result[2] = res.data;
-
-	return ret;
-}
-EXPORT_SYMBOL_GPL(qcom_scm_qseecom_dbg_call);
-
 /**
  * qcom_scm_qseecom_app_get_id() - Query the app ID for a given QSEE app name.
  * @app_name: The name of the app.
@@ -2878,6 +2854,16 @@ static int qcom_scm_qseecom_tee_init(struct qcom_scm *scm)
  */
 #define QSEECOM_UEFI_RPMB_LISTENER_ID 0x2000
 
+/*
+ * Dropping listener 0x2000 while qtee_supplicant is not running makes
+ * uefisecapp / efivarfs fail. Leave it registered unless explicitly asked.
+ */
+static bool qseecom_drop_uefi_rpmb_listener;
+module_param_named(drop_uefi_rpmb_listener, qseecom_drop_uefi_rpmb_listener,
+		   bool, 0644);
+MODULE_PARM_DESC(drop_uefi_rpmb_listener,
+		 "Drop UEFI RPMB listener 0x2000 (breaks efivarfs without qtee_supplicant)");
+
 static void qcom_scm_qseecom_drop_firmware_listener(struct qcom_scm *scm, u32 id)
 {
 	struct qcom_scm_desc desc = {};
@@ -2924,7 +2910,10 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 
 	dev_info(scm->dev, "qseecom: found qseecom with version 0x%x\n", version);
 
-	qcom_scm_qseecom_drop_firmware_listener(scm, QSEECOM_UEFI_RPMB_LISTENER_ID);
+	if (qseecom_drop_uefi_rpmb_listener &&
+	    of_machine_is_compatible("lenovo,tb520fu"))
+		qcom_scm_qseecom_drop_firmware_listener(scm,
+						       QSEECOM_UEFI_RPMB_LISTENER_ID);
 
 	/*
 	 * QSEE older than TZ.BF.4.0 takes the address of an application image

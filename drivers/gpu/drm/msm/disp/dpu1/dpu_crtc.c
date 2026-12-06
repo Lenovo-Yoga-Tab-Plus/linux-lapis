@@ -1663,10 +1663,17 @@ static void dpu_crtc_program_hdr_gamma(struct drm_crtc *crtc,
 		return;
 	}
 
+	/*
+	 * atomic_check runs for TEST_ONLY commits. A new blob is installed
+	 * on the real commit; the test must not publish it on the CRTC.
+	 */
+	if (crtc_state->state && crtc_state->state->test_only)
+		return;
+
 	entries = user ? user->data : NULL;
 	n = user ? user->length / sizeof(*entries) : 0;
 	blob = dpu_crtc_compose_hdr_gamma(crtc->dev, entries, n);
-	if (!blob)
+	if (IS_ERR_OR_NULL(blob))
 		return;
 
 	if (!dpu_crtc->hdr_gamma) {

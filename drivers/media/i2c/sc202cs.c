@@ -279,24 +279,27 @@ static int sc202cs_init_state(struct v4l2_subdev *sd,
 static int sc202cs_set_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct sc202cs *sc = to_sc202cs(sd);
-	int ret;
+	int ret = 0;
+
+	/* Same lock as sc202cs_set_ctrl(), via the control handler. */
+	mutex_lock(&sc->mutex);
 
 	if (!enable) {
 		if (!sc->streaming)
-			return 0;
+			goto out;
 		cci_write(sc->regmap, CCI_REG8(0x0100), 0x00, NULL);
 		fsleep(10000);
 		sc->streaming = false;
 		pm_runtime_put(sc->dev);
-		return 0;
+		goto out;
 	}
 
 	if (sc->streaming)
-		return 0;
+		goto out;
 
 	ret = pm_runtime_resume_and_get(sc->dev);
 	if (ret)
-		return ret;
+		goto out;
 
 	ret = cci_write(sc->regmap, sc202cs_mode_common[0].reg,
 			sc202cs_mode_common[0].val, NULL);
@@ -321,10 +324,12 @@ static int sc202cs_set_stream(struct v4l2_subdev *sd, int enable)
 		goto err;
 
 	sc->streaming = true;
-	return 0;
+	goto out;
 
 err:
 	pm_runtime_put(sc->dev);
+out:
+	mutex_unlock(&sc->mutex);
 	return ret;
 }
 

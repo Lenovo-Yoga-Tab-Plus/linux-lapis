@@ -8,8 +8,10 @@
 #include "msm_kms.h"
 #include "dsi.h"
 
+#include <drm/drm_atomic.h>
+#include <drm/drm_vblank.h>
 #include <drm/panel-novatek-nt36532.h>
-#include <linux/suspend.h>
+#include <linux/delay.h>
 
 #define DSI_CLOCK_MASTER	DSI_0
 #define DSI_CLOCK_SLAVE		DSI_1
@@ -206,29 +208,9 @@ struct dsi_bridge {
 	int id;
 	bool mode_switch_failed;
 	bool panel_scaling;
-	/* Host stayed powered across a userspace CRTC disable. */
-	bool link_held;
 	/* Stored mode does not match the timing still in the controller. */
 	bool timing_dirty;
 };
-
-static bool dsi_session_hold(struct dsi_bridge *dsi_bridge)
-{
-	return !dsi_bridge->mode_switch_failed &&
-	       READ_ONCE(pm_suspend_target_state) == PM_SUSPEND_ON;
-}
-
-static bool dsi_crtc_stays_active(struct drm_bridge *bridge)
-{
-	struct drm_crtc *crtc = bridge->encoder ? bridge->encoder->crtc : NULL;
-	struct drm_crtc_state *old_state;
-
-	if (!crtc || !crtc->state || !crtc->state->state)
-		return false;
-
-	old_state = drm_atomic_get_old_crtc_state(crtc->state->state, crtc);
-	return old_state && old_state->active && crtc->state->active;
-}
 
 #define to_dsi_bridge(x) container_of(x, struct dsi_bridge, base)
 
@@ -317,64 +299,6 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
 
 	DBG("id=%d", id);
 
-	/*
-	 * Same mode: the host is still programmed and the panel init below
-	 * is skipped. A different refresh on lapis keeps the same bit
-	 * clock. Powering the PHY off here is what leaves the glass black,
-	 * so rewrite the timing registers and let the panel reinit in
-	 * place. A bit-clock change still takes the power cycle below.
-	 */
-	if (to_dsi_bridge(bridge)->link_held) {
-		struct dsi_bridge *dsi_bridge = to_dsi_bridge(bridge);
-		bool dirty = dsi_bridge->timing_dirty;
-		bool phy_stays;
-
-		dsi_bridge->link_held = false;
-		dsi_bridge->mode_switch_failed = false;
-		dsi_bridge->timing_dirty = false;
-		if (!dirty)
-			return;
-
-		if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
-			return;
-
-		phy_stays = msm_dsi_host_byte_clk_matches_mode(host,
-							       is_bonded_dsi);
-		if (phy_stays && is_bonded_dsi && msm_dsi1 &&
-		    !msm_dsi_host_byte_clk_matches_mode(msm_dsi1->host, true))
-			phy_stays = false;
-
-		if (phy_stays) {
-			dev_info(&msm_dsi->pdev->dev,
-				 "DSI refresh changed, reprogramming timing\n");
-			msm_dsi_host_disable(host);
-			if (is_bonded_dsi && msm_dsi1)
-				msm_dsi_host_disable(msm_dsi1->host);
-
-			ret = msm_dsi_host_reprogram(host, is_bonded_dsi,
-						     msm_dsi->phy);
-			if (!ret && is_bonded_dsi && msm_dsi1)
-				ret = msm_dsi_host_reprogram(msm_dsi1->host,
-							     true, msm_dsi1->phy);
-			if (ret)
-				dev_err(&msm_dsi->pdev->dev,
-					"DSI timing reprogram failed: %d\n", ret);
-
-			msm_dsi_host_enable(host);
-			if (is_bonded_dsi && msm_dsi1)
-				msm_dsi_host_enable(msm_dsi1->host);
-			return;
-		}
-
-		dev_info(&msm_dsi->pdev->dev,
-			 "DSI refresh changed, resetting link\n");
-		msm_dsi_host_disable(host);
-		if (is_bonded_dsi && msm_dsi1)
-			msm_dsi_host_disable(msm_dsi1->host);
-		msm_dsi_phy_pll_save_state(msm_dsi->phy);
-		dsi_mgr_bridge_power_off(bridge);
-	}
-
 	/* Do nothing with the host if it is slave-DSI in case of bonded DSI */
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
 		return;
@@ -433,18 +357,7 @@ static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
 
 	DBG("id=%d", id);
 
-	/*
-	 * Logout disables the CRTC and the greeter enables it again. Powering
-	 * the host off here resets the panel and the picture does not return.
-	 * Suspend still takes the power-off path below.
-	 */
-	if (dsi_session_hold(to_dsi_bridge(bridge))) {
-		to_dsi_bridge(bridge)->mode_switch_failed = false;
-		to_dsi_bridge(bridge)->link_held = true;
-		return;
-	}
 	to_dsi_bridge(bridge)->mode_switch_failed = false;
-	to_dsi_bridge(bridge)->link_held = false;
 
 	/*
 	 * Do nothing with the host if it is slave-DSI in case of bonded DSI.
@@ -569,17 +482,7 @@ static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
 		goto failed;
 
 	to_dsi_bridge(bridge)->mode_switch_failed = false;
-	/*
-	 * The CRTC stayed active, so the flush after this commit latches
-	 * the shadow timing together with the DPU. A commit that stopped
-	 * video has no such latch: apply it before the next frame starts.
-	 */
-	if (!dsi_crtc_stays_active(bridge)) {
-		msm_dsi_host_disable_timing_db(host);
-		if (is_bonded_dsi && other_dsi)
-			msm_dsi_host_disable_timing_db(other_dsi->host);
-	}
-
+	/* Caihong clears TIMING_DB_MODE after wait_flush, not here. */
 	return;
 
 failed:
@@ -698,14 +601,18 @@ static int dsi_mgr_bridge_atomic_check(struct drm_bridge *bridge,
 	struct drm_crtc_state *old_crtc_state;
 
 	/*
-	 * Android does not change the refresh rate when the pen is undocked.
-	 * nt36532_pen_link_mode() stays empty so this never substitutes 120 Hz.
+	 * The NT36532E digitizer only scans the pen on the 120/60/30 Hz page.
+	 * Keep the mode userspace selected (e.g. 144 Hz) and switch link
+	 * timing seamlessly to 120 Hz while the pen is near.
 	 */
 	if (msm_dsi && msm_dsi->next_bridge) {
 		struct drm_panel *panel;
 
 		panel = drm_panel_bridge_get_panel(msm_dsi->next_bridge);
 		pen_mode = nt36532_pen_link_mode(panel, &crtc_state->mode);
+		if (pen_mode &&
+		    !crtc_state->state->test_only)
+			nt36532_commit_mode(panel, pen_mode);
 	}
 	if (pen_mode) {
 		old_crtc_state = drm_atomic_get_old_crtc_state(crtc_state->state,
@@ -743,7 +650,8 @@ static int dsi_mgr_bridge_atomic_check(struct drm_bridge *bridge,
 		link = nt36532_link_mode(panel, requested);
 		if (link) {
 			fixed_mode = link;
-			nt36532_commit_mode(panel, link);
+			if (!crtc_state->state->test_only)
+				nt36532_commit_mode(panel, link);
 		}
 	}
 
@@ -908,6 +816,71 @@ bool msm_dsi_manager_mode_switch_failed(struct drm_encoder *encoder)
 	return failed;
 }
 
+void msm_dsi_manager_pre_kickoff(struct drm_encoder *encoder)
+{
+	struct drm_bridge *bridge = drm_bridge_chain_get_first_bridge(encoder);
+	struct msm_dsi *dsi, *other;
+	int id;
+
+	if (!bridge || bridge->funcs != &dsi_mgr_bridge_funcs)
+		goto out;
+
+	id = dsi_mgr_bridge_get_id(bridge);
+	if (IS_BONDED_DSI() && !IS_MASTER_DSI_LINK(id))
+		goto out;
+
+	dsi = dsi_mgr_get_dsi(id);
+	if (dsi && dsi->next_bridge) {
+		struct drm_panel *panel;
+
+		panel = drm_panel_bridge_get_panel(dsi->next_bridge);
+		nt36532_pre_kickoff(panel, msm_dsi_host_write_set);
+	}
+
+	/*
+	 * After panel stage1: wait for the start of active scan (matching
+	 * vendor sde_encoder_vid_wait_for_active) so TIMING_FLUSH and the
+	 * immediately following DPU CTL_FLUSH cannot straddle a vsync edge.
+	 */
+	if (dsi && dsi->host && msm_dsi_host_timing_db_enabled(dsi->host)) {
+		if (encoder->crtc) {
+			drm_crtc_wait_one_vblank(encoder->crtc);
+			/* Step past any mdp/panel vsync skew into active scan. */
+			usleep_range(500, 550);
+		}
+		msm_dsi_host_flush_timing(dsi->host);
+		other = dsi_mgr_get_other_dsi(id);
+		if (IS_BONDED_DSI() && other && other->host)
+			msm_dsi_host_flush_timing(other->host);
+	}
+
+out:
+	drm_bridge_put(bridge);
+}
+
+void msm_dsi_manager_post_kickoff(struct drm_encoder *encoder)
+{
+	struct drm_bridge *bridge = drm_bridge_chain_get_first_bridge(encoder);
+	struct msm_dsi *dsi;
+	int id;
+
+	if (!bridge || bridge->funcs != &dsi_mgr_bridge_funcs)
+		goto out;
+
+	id = dsi_mgr_bridge_get_id(bridge);
+	/* Master sends stage 2. The slave of a bonded pair must not repeat it. */
+	if (IS_BONDED_DSI() && !IS_MASTER_DSI_LINK(id))
+		goto out;
+
+	dsi = dsi_mgr_get_dsi(id);
+	if (dsi && dsi->next_bridge)
+		nt36532_post_kickoff(drm_panel_bridge_get_panel(dsi->next_bridge),
+				     msm_dsi_host_write_set);
+
+out:
+	drm_bridge_put(bridge);
+}
+
 void msm_dsi_manager_disable_timing_db(struct drm_encoder *encoder)
 {
 	struct msm_dsi *msm_dsi;
@@ -927,10 +900,19 @@ void msm_dsi_manager_disable_timing_db(struct drm_encoder *encoder)
 		goto out;
 
 	msm_dsi = dsi_mgr_get_dsi(id);
+	other_dsi = dsi_mgr_get_other_dsi(id);
+	/*
+	 * Vendor dsi_ctrl_timing_db_update waits pf_time_in_us (up to 2 ms)
+	 * after mdp_vsync so panel_vsync finishes latching before DB clears.
+	 */
+	if ((msm_dsi && msm_dsi_host_timing_db_enabled(msm_dsi->host)) ||
+	    (IS_BONDED_DSI() && other_dsi &&
+	     msm_dsi_host_timing_db_enabled(other_dsi->host)))
+		usleep_range(2000, 2050);
+
 	if (msm_dsi)
 		msm_dsi_host_disable_timing_db(msm_dsi->host);
 
-	other_dsi = dsi_mgr_get_other_dsi(id);
 	if (IS_BONDED_DSI() && other_dsi)
 		msm_dsi_host_disable_timing_db(other_dsi->host);
 
@@ -971,13 +953,28 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 		return PTR_ERR(connector);
 	}
 	dsi_bridge->connector = connector;
+	msm_dsi->connector = connector;
 	dsi_bridge->panel_scaling = msm_dsi->next_bridge &&
 		of_device_is_compatible(msm_dsi->next_bridge->of_node, "csot,ppc100hb1-1");
 
 	return 0;
 }
 
-int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
+/*
+ * Panel properties that keep their default in the connector state. That
+ * state exists after drm_mode_config_reset(), and the connector must not be
+ * registered yet.
+ */
+void msm_dsi_connector_late_init(struct msm_dsi *msm_dsi)
+{
+	if (!msm_dsi || !msm_dsi->connector || !msm_dsi->next_bridge)
+		return;
+
+	nt36532_connector_init(drm_panel_bridge_get_panel(msm_dsi->next_bridge),
+			       msm_dsi->connector);
+}
+
+int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg, unsigned int count)
 {
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
 	struct msm_dsi *msm_dsi0 = dsi_mgr_get_dsi(DSI_0);
@@ -1012,7 +1009,13 @@ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
 	}
 
 	ret = is_read ? msm_dsi_host_cmd_rx(host, msg) :
-			msm_dsi_host_cmd_tx(host, msg);
+			msm_dsi_host_cmd_tx(host, msg, count);
+	if (ret >= 0 && need_sync && msm_dsi0) {
+		int sync_ret = msm_dsi_host_cmd_xfer_wait(msm_dsi0->host);
+
+		if (sync_ret)
+			ret = sync_ret;
+	}
 
 	msm_dsi_host_xfer_restore(host, msg);
 
@@ -1032,8 +1035,10 @@ bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len)
 	if (IS_SYNC_NEEDED() && (id == DSI_0))
 		return false;
 
-	if (IS_SYNC_NEEDED() && msm_dsi0)
+	if (IS_SYNC_NEEDED() && msm_dsi0) {
+		msm_dsi_host_cmd_xfer_reinit(msm_dsi0->host);
 		msm_dsi_host_cmd_xfer_commit(msm_dsi0->host, dma_base, len);
+	}
 
 	msm_dsi_host_cmd_xfer_commit(host, dma_base, len);
 

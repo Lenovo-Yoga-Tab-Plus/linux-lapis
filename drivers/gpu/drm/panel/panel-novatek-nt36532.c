@@ -22,10 +22,12 @@
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/gpio/consumer.h>
+#include <linux/kernel.h>
+#include <linux/ktz8866.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/suspend.h>
+#include <linux/timekeeping.h>
 #include <linux/of_graph.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sysfs.h>
@@ -65,15 +67,23 @@ struct nt36532 {
 	bool prepared;
 	/* Mode last programmed into the DDIC. -1 until the first init. */
 	int programmed_index;
-	/* Mode chosen by atomic check for the commit that is about to land. */
+	/* Mode chosen by a non-test atomic check. Fallback for cold init. */
 	int pending_index;
-	/* CRTC was disabled while the system stayed running. The link is up. */
-	bool link_held;
-	/* The following unprepare must power the panel off. */
+	int post_kickoff_mode_plus_one;
+	/* After DFPS flush: wait one vblank then send pen-enable-touch (78=80). */
+	bool post_kickoff_enable_touch;
+	/*
+	 * Android LAPIS VRR: stage1 is sent at kickoff (after wait-active),
+	 * not in mode_set. 2 = to-144 pen-disable. To-120 sends no stage 1.
+	 */
+	u8 pre_kickoff_stage1;
+	/* A failed seamless switch must power the panel off on the next cycle. */
 	bool force_reset;
 	/* DCS 0x55. Stock boot value is UI (1). */
 	u8 cabc_mode;
 	bool hdr_props;
+	/* Last value this driver sent to page 0x27 register 0x78. 0 means clear. */
+	u8 gate_believed;
 };
 
 struct nt36532_panel_mode {
@@ -102,8 +112,16 @@ struct panel_info {
 
 	bool is_dual_dsi;
 	bool lock_cmd_page;
+	bool stage_120_after_kickoff;
 	/* Page-0x10 register 0x90. Non-zero on lapis; the 144 page reloads DSC. */
 	u8 dsc_ctrl;
+	/* Stock DFPS tables. NULL on panels that do not switch 144 <-> 120. */
+	const u8 (*to_120)[2];
+	unsigned int to_120_len;
+	const u8 (*to_144)[2];
+	unsigned int to_144_len;
+	const u8 (*enable_touch)[2];
+	unsigned int enable_touch_len;
 };
 
 #define CSOT_BASE_CLOCK_KHZ \
@@ -140,17 +158,28 @@ static inline struct nt36532 *to_nt36532(struct drm_panel *panel)
 	return container_of(panel, struct nt36532, panel);
 }
 
-/* Userspace turning the CRTC off is not suspend. Keep the link up. */
-static bool nt36532_session_hold(struct nt36532 *ctx)
+static void nt36532_trace_ctx(struct nt36532 *ctx, const char *step)
 {
-	return !ctx->force_reset &&
-	       READ_ONCE(pm_suspend_target_state) == PM_SUSPEND_ON;
+	if (!ctx || !ctx->dsi[0] || !step)
+		return;
+
+	dev_dbg(&ctx->dsi[0]->dev,
+		"lapis-sw: %lld %s prog=%d pend=%d gate=0x%02x\n",
+		ktime_to_ms(ktime_get_boottime()), step,
+		ctx->programmed_index, ctx->pending_index,
+		ctx->gate_believed);
 }
 
-static unsigned int nt36532_get_current_mode(struct nt36532 *ctx);
-static int nt36532_write_refresh(struct nt36532 *ctx, int old_index,
-				 int new_index);
+static const struct drm_panel_funcs nt36532_panel_funcs;
 
+static void nt36532_clear_staged(struct nt36532 *ctx)
+{
+	ctx->pre_kickoff_stage1 = 0;
+	ctx->post_kickoff_enable_touch = false;
+	ctx->post_kickoff_mode_plus_one = 0;
+}
+
+static int nt36532_target_index(struct nt36532 *ctx);
 static inline struct mipi_dsi_device *to_primary_dsi(struct nt36532 *ctx)
 {
 	/* Sync on DSI1 for dual dsi */
@@ -191,12 +220,20 @@ static int nt36532_apply_cabc(struct nt36532 *ctx)
 {
 	struct mipi_dsi_device *dsi = to_primary_dsi(ctx);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+	unsigned long saved_flags = dsi->mode_flags;
 	u8 mode = ctx->cabc_mode;
 
 	/*
-	 * Stock qcom,mdss-dsi-cabc-mode-*-commands, sent in LP mode.
+	 * Stock qcom,mdss-dsi-cabc-mode-*-commands.
 	 * 0 off, 1 UI, 2 still, 3 moving. The page stays 0x10.
+	 * Live video takes these in HS. LP over a scanning link stalls.
 	 */
+	if (ctx->prepared && ctx->connector && ctx->connector->state &&
+	    ctx->connector->state->crtc &&
+	    ctx->connector->state->crtc->state &&
+	    ctx->connector->state->crtc->state->active)
+		dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xaa);
@@ -209,6 +246,7 @@ static int nt36532_apply_cabc(struct nt36532 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xaa);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
 
+	dsi->mode_flags = saved_flags;
 	return dsi_ctx.accum_err;
 }
 
@@ -270,59 +308,7 @@ static int nt36532_prepare(struct drm_panel *panel)
 {
 	struct nt36532 *ctx = to_nt36532(panel);
 	unsigned int nsupplies = ctx->panel_info->num_supplies;
-	int index, ret;
-
-	if (ctx->link_held) {
-		struct mipi_dsi_multi_context dsi_ctx = {
-			.dsi = to_primary_dsi(ctx),
-		};
-
-		ctx->link_held = false;
-		index = ctx->pending_index;
-		if (index < 0)
-			index = nt36532_get_current_mode(ctx);
-		/*
-		 * Same page as the mode that is already up. Display-on
-		 * brings the panel back if the video gap made it blank
-		 * itself. A different page resets in place below.
-		 */
-		if (!ctx->force_reset && index == ctx->programmed_index) {
-			if (ctx->panel_info->lock_cmd_page) {
-				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
-				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
-				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xaa);
-				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x55);
-				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x99);
-			}
-			mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
-			if (ctx->panel_info->lock_cmd_page) {
-				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x55);
-				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xaa);
-				mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
-			}
-			return 0;
-		}
-
-		/*
-		 * The other refresh page. The host kept the PHY. Reset the
-		 * panel and run that page's init. Dropping the supplies or
-		 * the backlight here is the logout black screen.
-		 */
-		ctx->force_reset = false;
-		ctx->panel_info->reset(ctx);
-		mutex_lock(&ctx->lock);
-		ret = ctx->panel_info->init_sequence(ctx);
-		if (!ret) {
-			ctx->prepared = true;
-			ctx->programmed_index = index;
-		}
-		mutex_unlock(&ctx->lock);
-		if (ret < 0)
-			dev_err(&ctx->dsi[0]->dev,
-				"Failed to reinit panel for refresh change: %d\n",
-				ret);
-		return ret;
-	}
+	int ret;
 
 	ctx->force_reset = false;
 
@@ -330,24 +316,46 @@ static int nt36532_prepare(struct drm_panel *panel)
 	if (ret)
 		return ret;
 
+	/*
+	 * Probe leaves reset released, and the first init (the boot
+	 * greeter) powers the rails in that state, then pulses reset.
+	 * Unprepare holds reset asserted across the power cut. Raising
+	 * the rails while it is still asserted does not match boot, and
+	 * the 120 Hz init that follows leaves the glass dark. Release it
+	 * before the rails come back so the pulse below is the one the
+	 * panel sees.
+	 */
+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+
 	ret = regulator_bulk_enable(nsupplies, ctx->supplies);
 	if (ret < 0)
 		return ret;
+
+	/* ENP, 5 ms, ENN, after VDDIO/VDD/VCI and before the reset pulse. */
+	ktz8866_bias_enable();
 
 	ctx->panel_info->reset(ctx);
 
 	mutex_lock(&ctx->lock);
 	ret = ctx->panel_info->init_sequence(ctx);
 	if (!ret) {
+		u8 power = 0;
+		int read = mipi_dsi_dcs_read(to_primary_dsi(ctx),
+					     MIPI_DCS_GET_POWER_MODE,
+					     &power, 1);
+		char step[40];
+
 		ctx->prepared = true;
-		ctx->programmed_index = ctx->pending_index >= 0 ?
-					ctx->pending_index :
-					nt36532_get_current_mode(ctx);
+		ctx->programmed_index = nt36532_target_index(ctx);
+		snprintf(step, sizeof(step), "power mode 0x%02x ret=%d",
+			 power, read);
+		nt36532_trace_ctx(ctx, step);
 	}
 	mutex_unlock(&ctx->lock);
 	if (ret < 0) {
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 		regulator_bulk_disable(nsupplies, ctx->supplies);
+		ktz8866_bias_disable();
 		return ret;
 	}
 
@@ -381,12 +389,16 @@ static void nt36532_backlight_work(struct work_struct *work)
 		goto error;
 	}
 
+	/* Init already sent 0x11 and 0x29. This only turns the backlight on. */
 	ret = backlight_enable(ctx->backlight);
-	if (!ret)
+	if (!ret) {
+		WRITE_ONCE(ctx->backlight_pending, false);
 		return;
+	}
 
 	backlight_disable(ctx->backlight);
 error:
+	WRITE_ONCE(ctx->backlight_pending, false);
 	dev_err(dev, "Failed to enable backlight after first frame: %d\n", ret);
 }
 
@@ -394,6 +406,7 @@ static int nt36532_enable(struct drm_panel *panel)
 {
 	struct nt36532 *ctx = to_nt36532(panel);
 
+	nt36532_trace_ctx(ctx, "enable");
 	if (!ctx->backlight)
 		return 0;
 	if (!ctx->connector || !ctx->connector->state ||
@@ -402,30 +415,8 @@ static int nt36532_enable(struct drm_panel *panel)
 
 	ctx->backlight_crtc = ctx->connector->state->crtc;
 	WRITE_ONCE(ctx->backlight_pending, true);
-	schedule_work(&ctx->backlight_work);
-
-	return 0;
-}
-
-static int nt36532_disable(struct drm_panel *panel)
-{
-	struct nt36532 *ctx = to_nt36532(panel);
-	int ret;
-
-	/* Logout disables the CRTC. Leave the backlight on; the greeter
-	 * reuses this link instead of powering the panel down.
-	 */
-	if (nt36532_session_hold(ctx))
-		return 0;
-
-	WRITE_ONCE(ctx->backlight_pending, false);
-	if (ctx->backlight_crtc)
-		wake_up_all(drm_crtc_vblank_waitqueue(ctx->backlight_crtc));
-	cancel_work_sync(&ctx->backlight_work);
-
-	ret = backlight_disable(ctx->backlight);
-	if (ret)
-		dev_err(&ctx->dsi[0]->dev, "Failed to disable backlight: %d\n", ret);
+	if (!ctx->post_kickoff_mode_plus_one)
+		schedule_work(&ctx->backlight_work);
 
 	return 0;
 }
@@ -434,6 +425,10 @@ static int nt36532_off(struct nt36532 *ctx)
 {
 	struct mipi_dsi_device *dsi = to_primary_dsi(ctx);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+	unsigned long saved_flags = dsi->mode_flags;
+
+	/* HS while the video engine is still scanning. */
+	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	if (ctx->panel_info->lock_cmd_page) {
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
@@ -445,7 +440,6 @@ static int nt36532_off(struct nt36532 *ctx)
 	}
 
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
-	mipi_dsi_usleep_range(&dsi_ctx, 10000, 10100);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 100);
 
@@ -457,34 +451,60 @@ static int nt36532_off(struct nt36532 *ctx)
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
 	}
 
+	dsi->mode_flags = saved_flags;
 	return dsi_ctx.accum_err;
+}
+
+static int nt36532_disable(struct drm_panel *panel)
+{
+	struct nt36532 *ctx = to_nt36532(panel);
+	int ret;
+
+	WRITE_ONCE(ctx->backlight_pending, false);
+	if (ctx->backlight_crtc)
+		wake_up_all(drm_crtc_vblank_waitqueue(ctx->backlight_crtc));
+	cancel_work_sync(&ctx->backlight_work);
+
+	ret = backlight_disable(ctx->backlight);
+	if (ret)
+		dev_err(&ctx->dsi[0]->dev, "Failed to disable backlight: %d\n", ret);
+
+	mutex_lock(&ctx->lock);
+	nt36532_clear_staged(ctx);
+	if (ctx->prepared)
+		ret = nt36532_off(ctx);
+	else
+		ret = 0;
+	mutex_unlock(&ctx->lock);
+	if (ret < 0)
+		dev_err(&ctx->dsi[0]->dev, "Failed to turn panel off: %d\n", ret);
+
+	return 0;
 }
 
 static int nt36532_unprepare(struct drm_panel *panel)
 {
 	struct nt36532 *ctx = to_nt36532(panel);
-	struct device *dev = &ctx->dsi[0]->dev;
-	int ret;
 
-	if (nt36532_session_hold(ctx)) {
-		ctx->link_held = true;
-		return 0;
-	}
-
-	ctx->force_reset = false;
-	ctx->link_held = false;
+	/*
+	 * pen_work takes the modeset locks this unprepare already holds,
+	 * so cancel without waiting. The work bails out once prepared is clear.
+	 */
 	mutex_lock(&ctx->lock);
 	ctx->prepared = false;
-	ret = nt36532_off(ctx);
+	ctx->force_reset = false;
+	WRITE_ONCE(ctx->pen_present, false);
 	mutex_unlock(&ctx->lock);
-	if (ret < 0)
-		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
+	cancel_delayed_work(&ctx->pen_work);
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ctx->panel_info->num_supplies, ctx->supplies);
+	/* ENN, 5 ms, ENP, 5 ms, after reset is asserted and the rails are off. */
+	ktz8866_bias_disable();
 
 	return 0;
 }
+
 
 /*
  * Stock ZUI marks both the Tianma and BOE NT36532 nodes HDR-capable:
@@ -628,19 +648,6 @@ static void lapis_publish_hdr(struct nt36532 *ctx, struct drm_connector *connect
 	connector->display_info.bpc = bpc;
 	connector->display_info.width_mm = width_mm;
 	connector->display_info.height_mm = height_mm;
-
-	if (ctx->hdr_props || !connector->state ||
-	    !dev->mode_config.hdr_output_metadata_property)
-		return;
-
-	drm_connector_attach_hdr_output_metadata_property(connector);
-	drm_connector_attach_max_bpc_property(connector, 8, bpc);
-	if (!drm_mode_create_dp_colorspace_property(connector,
-						    BIT(DRM_MODE_COLORIMETRY_BT2020_RGB)))
-		drm_connector_attach_colorspace_property(connector);
-	ctx->hdr_props = true;
-	dev_info(dev->dev,
-		 "NT36532 HDR: 418 cd/m2 peak, 0.32 cd/m2 black, PQ + SDR gamma\n");
 }
 
 static int nt36532_get_modes(struct drm_panel *panel,
@@ -661,7 +668,8 @@ static int nt36532_get_modes(struct drm_panel *panel,
 			return -ENOMEM;
 
 		mode->type = DRM_MODE_TYPE_DRIVER;
-		if (!i)
+		/* The first mode listed is the preferred one. */
+		if (!count)
 			mode->type |= DRM_MODE_TYPE_PREFERRED;
 
 		/*
@@ -704,19 +712,26 @@ static int nt36532_find_mode(struct nt36532 *ctx,
 	return -EINVAL;
 }
 
-static unsigned int nt36532_get_current_mode(struct nt36532 *ctx)
+
+/*
+ * Mode a cold init programs. Prepare runs after the atomic state has been
+ * swapped, so the CRTC state is the mode this commit is bringing up and the
+ * one the DSI host was just programmed with. pending_index is the fallback
+ * when that CRTC state has no mode. Test-only checks do not write it.
+ */
+static int nt36532_target_index(struct nt36532 *ctx)
 {
-	struct drm_crtc_state *crtc_state;
-	int mode;
+	struct drm_connector *connector = ctx->connector;
+	int index = -EINVAL;
 
-	if (!ctx->connector || !ctx->connector->state ||
-	    !ctx->connector->state->crtc)
-		return 0;
+	if (connector && connector->state && connector->state->crtc &&
+	    connector->state->crtc->state)
+		index = nt36532_find_mode(ctx,
+				&connector->state->crtc->state->adjusted_mode);
+	if (index < 0)
+		index = ctx->pending_index;
 
-	crtc_state = ctx->connector->state->crtc->state;
-	mode = nt36532_find_mode(ctx, &crtc_state->adjusted_mode);
-
-	return mode < 0 ? 0 : mode;
+	return index < 0 ? 0 : index;
 }
 
 static bool nt36532_mode_switch_is_seamless(
@@ -733,11 +748,17 @@ static bool nt36532_mode_switch_is_seamless(
 		return false;
 
 	/*
-	 * Same DSI bit clock is a porch change the host can do without a
-	 * PLL relock. 120 and 144 Hz do not share a DRM clock: that switch
-	 * is a full panel init, not a command written into the old porch.
+	 * Same-page VFP changes (120/60/30 or 144/90) use the caihong path.
+	 * On lapis, 144/90 <-> 120/60/30 also shares the DSI byte/pixel clock
+	 * and follows stock Android DFPS: keep DPU INTF and DSI video running,
+	 * flush the new porch on the kickoff frame, and send the stock HS page
+	 * sequence (stage 1 before kickoff toward 144, stage 2/3 after kickoff).
 	 */
-	return old_mode->clock == new_mode->clock;
+	if (ctx->panel_info->modes[old_index].refresh_b2 ==
+	    ctx->panel_info->modes[new_index].refresh_b2)
+		return true;
+
+	return ctx->panel_info->stage_120_after_kickoff;
 }
 
 static bool nt36532_mode_allows_pen(const struct nt36532_panel_mode *mode)
@@ -793,6 +814,7 @@ static void nt36532_write_dsc(struct nt36532 *ctx,
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x27);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x78, 0x80);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x10);
+	ctx->gate_believed = 0x80;
 }
 
 /*
@@ -827,6 +849,7 @@ static int nt36532_write_refresh(struct nt36532 *ctx, int old_index,
 	struct mipi_dsi_device *dsi = to_primary_dsi(ctx);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 	const struct nt36532_panel_mode *mode;
+	unsigned long saved_flags;
 	bool same_page;
 
 	if (new_index < 0 || new_index >= ctx->panel_info->num_modes)
@@ -836,6 +859,19 @@ static int nt36532_write_refresh(struct nt36532 *ctx, int old_index,
 	same_page = old_index >= 0 &&
 		    ctx->panel_info->modes[old_index].refresh_b2 == mode->refresh_b2;
 
+	/*
+	 * Same-page 0xb3 waits 64 ms outside ctx->lock so cabc_mode_store
+	 * is not stuck for the gap. The DSI writes themselves hold the lock.
+	 */
+	mutex_lock(&ctx->lock);
+	/*
+	 * A page change is sent in HS while the old porch is still running.
+	 * LP during that burst is what timed out and left the glass black.
+	 */
+	saved_flags = dsi->mode_flags;
+	if (!same_page)
+		dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+
 	if (ctx->panel_info->lock_cmd_page) {
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xaa);
@@ -844,14 +880,22 @@ static int nt36532_write_refresh(struct nt36532 *ctx, int old_index,
 	}
 
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb2, mode->refresh_b2);
+	if (same_page) {
+		dsi->mode_flags = saved_flags;
+		mutex_unlock(&ctx->lock);
+		if (!dsi_ctx.accum_err)
+			msleep(64);
+		mutex_lock(&ctx->lock);
+		saved_flags = dsi->mode_flags;
+	}
+
 	/*
 	 * VFP switches stay on one page and the panel wants the gap before
 	 * 0xb3. An HFP page change must not sit on the previous porch, so
 	 * 0xb3 follows immediately and the host latches the new porch after.
 	 */
-	if (same_page)
-		mipi_dsi_msleep(&dsi_ctx, 64);
-	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb3, mode->refresh_b3);
+	if (!dsi_ctx.accum_err)
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb3, mode->refresh_b3);
 
 	/*
 	 * 144/90 leave the touch block idle until 0x78 is 0x80. Do not send
@@ -859,10 +903,12 @@ static int nt36532_write_refresh(struct nt36532 *ctx, int old_index,
 	 * is live video and the extra commands blank the panel. 0x00 is the
 	 * touch-off value and must not be sent.
 	 */
-	if (ctx->panel_info->dsc_ctrl && !nt36532_mode_allows_pen(mode)) {
+	if (!dsi_ctx.accum_err && ctx->panel_info->dsc_ctrl &&
+	    !nt36532_mode_allows_pen(mode) && ctx->gate_believed != 0x80) {
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x27);
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x78, 0x80);
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
+		ctx->gate_believed = 0x80;
 	}
 
 	if (ctx->panel_info->lock_cmd_page) {
@@ -871,11 +917,17 @@ static int nt36532_write_refresh(struct nt36532 *ctx, int old_index,
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf2, 0x66);
 	}
 
-	if (!dsi_ctx.accum_err)
-		ctx->programmed_index = new_index;
+	dsi->mode_flags = saved_flags;
 
+	if (!dsi_ctx.accum_err) {
+		ctx->programmed_index = new_index;
+		nt36532_trace_ctx(ctx, "page written");
+	}
+
+	mutex_unlock(&ctx->lock);
 	return dsi_ctx.accum_err;
 }
+
 
 static bool nt36532_hw_needs_update(struct nt36532 *ctx, struct drm_crtc *crtc)
 {
@@ -907,7 +959,7 @@ static int nt36532_kick_modeset(struct nt36532 *ctx)
 	bool present;
 	int ret = 0;
 
-	if (!ctx->connector)
+	if (!ctx->connector || !ctx->prepared)
 		return 0;
 
 	dev = ctx->connector->dev;
@@ -937,7 +989,8 @@ retry:
 		goto out;
 	}
 
-	if (!crtc_state->active || !nt36532_hw_needs_update(ctx, crtc))
+	if (!ctx->prepared || !crtc_state->active ||
+	    !nt36532_hw_needs_update(ctx, crtc))
 		goto out;
 
 	crtc_state->mode_changed = true;
@@ -968,10 +1021,69 @@ static void nt36532_pen_work(struct work_struct *work)
 	struct nt36532 *ctx = container_of(work, struct nt36532, pen_work.work);
 	int ret;
 
+	mutex_lock(&ctx->lock);
+	if (!ctx->prepared) {
+		mutex_unlock(&ctx->lock);
+		return;
+	}
+	mutex_unlock(&ctx->lock);
+
 	ret = nt36532_kick_modeset(ctx);
 	if (ret)
 		dev_err(&ctx->dsi[0]->dev, "pen timing update failed: %d\n", ret);
 }
+
+/*
+ * Lapis Android DFPS command sets. Stage 1 (to 144) runs before TIMING_FLUSH;
+ * stage 2/3 run from nt36532_post_kickoff after CTL flush.
+ * pen-disable switches to the 144 Hz page and keeps the touch gate at 0x80;
+ * pen-enable-touch restores 0x80 after kickoff. 0x78=0x00 is never sent.
+ * Stock stage 1 toward 120 is a no-op and is not sent.
+ * BOE is the Tianma sequence plus the 0xfb,0x01 page unlock its init uses.
+ */
+static const u8 tianma_others_switch[][2] = {
+	{ 0xff, 0x10 }, { 0xf0, 0xaa }, { 0xf1, 0x55 }, { 0xf2, 0x99 },
+	{ 0xb2, 0x91 }, { 0xb3, 0x40 },
+	{ 0xf0, 0x55 }, { 0xf1, 0xaa }, { 0xf2, 0x66 },
+};
+
+static const u8 tianma_pen_disable_control[][2] = {
+	{ 0xff, 0x10 }, { 0xf0, 0xaa }, { 0xf1, 0x55 }, { 0xf2, 0x99 },
+	{ 0xb2, 0x80 }, { 0xb3, 0x00 },
+	{ 0xff, 0x27 }, { 0x78, 0x80 },
+	{ 0xff, 0x10 }, { 0xf0, 0x55 }, { 0xf1, 0xaa }, { 0xf2, 0x66 },
+};
+
+static const u8 tianma_pen_enable_touch_cmd[][2] = {
+	{ 0xff, 0x10 }, { 0xf0, 0xaa }, { 0xf1, 0x55 }, { 0xf2, 0x99 },
+	{ 0xff, 0x27 }, { 0x78, 0x80 },
+	{ 0xff, 0x10 }, { 0xf0, 0x55 }, { 0xf1, 0xaa }, { 0xf2, 0x66 },
+};
+
+static const u8 boe_others_switch[][2] = {
+	{ 0xff, 0x10 }, { 0xfb, 0x01 },
+	{ 0xf0, 0xaa }, { 0xf1, 0x55 }, { 0xf2, 0x99 },
+	{ 0xb2, 0x91 }, { 0xb3, 0x40 },
+	{ 0xff, 0x10 }, { 0xfb, 0x01 },
+	{ 0xf0, 0x55 }, { 0xf1, 0xaa }, { 0xf2, 0x66 },
+};
+
+static const u8 boe_pen_disable_control[][2] = {
+	{ 0xff, 0x10 }, { 0xfb, 0x01 },
+	{ 0xf0, 0xaa }, { 0xf1, 0x55 }, { 0xf2, 0x99 },
+	{ 0xb2, 0x80 }, { 0xb3, 0x00 },
+	{ 0xff, 0x27 }, { 0xfb, 0x01 }, { 0x78, 0x80 },
+	{ 0xff, 0x10 }, { 0xfb, 0x01 },
+	{ 0xf0, 0x55 }, { 0xf1, 0xaa }, { 0xf2, 0x66 },
+};
+
+static const u8 boe_pen_enable_touch_cmd[][2] = {
+	{ 0xff, 0x10 }, { 0xfb, 0x01 },
+	{ 0xf0, 0xaa }, { 0xf1, 0x55 }, { 0xf2, 0x99 },
+	{ 0xff, 0x27 }, { 0xfb, 0x01 }, { 0x78, 0x80 },
+	{ 0xff, 0x10 }, { 0xfb, 0x01 },
+	{ 0xf0, 0x55 }, { 0xf1, 0xaa }, { 0xf2, 0x66 },
+};
 
 static int nt36532_mode_switch(struct drm_panel *panel,
 			       const struct drm_display_mode *old_mode,
@@ -979,6 +1091,7 @@ static int nt36532_mode_switch(struct drm_panel *panel,
 {
 	struct nt36532 *ctx = to_nt36532(panel);
 	int old_index, new_index;
+	int ret = 0;
 
 	old_index = nt36532_find_mode(ctx, old_mode);
 	new_index = nt36532_find_mode(ctx, new_mode);
@@ -987,7 +1100,37 @@ static int nt36532_mode_switch(struct drm_panel *panel,
 	if (old_index == new_index)
 		return 0;
 
-	if (nt36532_write_refresh(ctx, old_index, new_index)) {
+	/*
+	 * Stock lapis 144/90 <-> 120/60/30 DFPS: video and DPU INTF stay up,
+	 * the kickoff flushes the new porch on both DPU INTF and DSI together:
+	 *   -> 120: no stage 1 on Tianma; stage 2 (0xb2=0x91 0xb3=0x40) in
+	 *           post_kickoff.
+	 *   -> 144: stage 1 (pen-disable-control with 0x78=0x80) before
+	 *           TIMING_FLUSH; stage 3 (pen-enable-touch 0x78=0x80) one
+	 *           vblank after kickoff.
+	 */
+	if (ctx->panel_info->modes[old_index].refresh_b2 !=
+	    ctx->panel_info->modes[new_index].refresh_b2) {
+		bool to_120 = nt36532_mode_allows_pen(
+			&ctx->panel_info->modes[new_index]);
+
+		ctx->pre_kickoff_stage1 = to_120 ? 0 : 2;
+		ctx->post_kickoff_enable_touch = !to_120;
+		ctx->post_kickoff_mode_plus_one = new_index + 1;
+		nt36532_trace_ctx(ctx, to_120 ? "seamless arm 144 to 120" :
+						"seamless arm 120 to 144");
+		return 0;
+	}
+
+	/*
+	 * Caihong nt36532_mode_switch: 0xb2, 64 ms, 0xb3, while video stays up.
+	 * This only runs for a same-page VFP change. 144 arms 0x78=0x80 inside
+	 * write_refresh; the pen page does not touch the gate.
+	 */
+	nt36532_clear_staged(ctx);
+	ret = nt36532_write_refresh(ctx, old_index, new_index);
+
+	if (ret) {
 		ctx->force_reset = true;
 		return -EIO;
 	}
@@ -1009,10 +1152,31 @@ const struct drm_display_mode *
 nt36532_pen_link_mode(struct drm_panel *panel,
 		      const struct drm_display_mode *requested)
 {
-	/* Android keeps the selected refresh rate when the pen is undocked.
-	 * The 144 Hz page arms the pen with register 0x78 = 0x80.
-	 */
-	return NULL;
+	struct nt36532 *ctx;
+	const struct drm_display_mode *pen_mode;
+	int requested_index, pen_index;
+
+	if (!panel || panel->funcs != &nt36532_panel_funcs || !requested)
+		return NULL;
+	if (!READ_ONCE(to_nt36532(panel)->pen_present))
+		return NULL;
+
+	ctx = to_nt36532(panel);
+	requested_index = nt36532_find_mode(ctx, requested);
+	if (requested_index < 0 ||
+	    nt36532_mode_allows_pen(&ctx->panel_info->modes[requested_index]))
+		return NULL;
+
+	pen_index = nt36532_pen_rate_index(ctx);
+	if (pen_index < 0)
+		return NULL;
+
+	pen_mode = &ctx->panel_info->modes[pen_index].mode;
+	if (!ctx->panel_info->stage_120_after_kickoff &&
+	    pen_mode->clock != requested->clock)
+		return NULL;
+
+	return pen_mode;
 }
 
 const struct drm_display_mode *
@@ -1051,20 +1215,220 @@ void nt36532_commit_mode(struct drm_panel *panel,
 }
 EXPORT_SYMBOL_GPL(nt36532_commit_mode);
 
+/*
+ * HDR connector properties for the 10-bit panels: HDR output metadata, max
+ * bpc and the BT.2020 colorspace. The EDID that goes with them is built in
+ * get_modes.
+ *
+ * The DSI host calls this once the connector has its reset state and before
+ * the DRM device is registered. Properties cannot be created or attached
+ * after registration, and max bpc stores its default in the connector state.
+ */
+void nt36532_connector_init(struct drm_panel *panel,
+			    struct drm_connector *connector)
+{
+	struct drm_device *dev;
+	struct nt36532 *ctx;
+
+	if (IS_ERR_OR_NULL(panel) || panel->funcs != &nt36532_panel_funcs ||
+	    !connector)
+		return;
+
+	ctx = to_nt36532(panel);
+	dev = connector->dev;
+	if (ctx->hdr_props || ctx->dsc.bits_per_component < 10 ||
+	    !connector->state || !dev->mode_config.hdr_output_metadata_property)
+		return;
+
+	drm_connector_attach_hdr_output_metadata_property(connector);
+	drm_connector_attach_max_bpc_property(connector, 8,
+					      ctx->dsc.bits_per_component);
+	if (!drm_mode_create_dp_colorspace_property(connector,
+						    BIT(DRM_MODE_COLORIMETRY_BT2020_RGB)))
+		drm_connector_attach_colorspace_property(connector);
+	ctx->hdr_props = true;
+	dev_info(dev->dev,
+		 "NT36532 HDR: 418 cd/m2 peak, 0.32 cd/m2 black, PQ + SDR gamma\n");
+}
+EXPORT_SYMBOL_GPL(nt36532_connector_init);
+
 void nt36532_pen_set_present(struct drm_panel *panel, bool present)
 {
-	/* Undocking the pen must not change the refresh rate. */
+	struct nt36532 *ctx;
+
+	if (!panel || panel->funcs != &nt36532_panel_funcs)
+		return;
+
+	ctx = to_nt36532(panel);
+	mutex_lock(&ctx->lock);
+	if (!ctx->prepared) {
+		mutex_unlock(&ctx->lock);
+		return;
+	}
+	WRITE_ONCE(ctx->pen_present, present);
+	mutex_unlock(&ctx->lock);
+	/*
+	 * The NT36532E digitizer only scans the stylus on the 120/60/30 Hz
+	 * page. Drop link timing to 120 Hz immediately on detect and delay
+	 * leave slightly so a brief hover gap does not bounce back to 144 Hz.
+	 */
+	mod_delayed_work(system_wq, &ctx->pen_work,
+			 present ? 0 : msecs_to_jiffies(400));
 }
 EXPORT_SYMBOL_GPL(nt36532_pen_set_present);
 
 void nt36532_require_reset(struct drm_panel *panel)
 {
+	struct nt36532 *ctx;
+
 	if (!panel || panel->funcs != &nt36532_panel_funcs)
 		return;
 
-	to_nt36532(panel)->force_reset = true;
+	ctx = to_nt36532(panel);
+	mutex_lock(&ctx->lock);
+	ctx->force_reset = true;
+	nt36532_clear_staged(ctx);
+	mutex_unlock(&ctx->lock);
 }
 EXPORT_SYMBOL_GPL(nt36532_require_reset);
+
+static int nt36532_send_dfps(struct nt36532 *ctx, nt36532_write_set_fn *write_set,
+			    const u8 (*table)[2], unsigned int len)
+{
+	if (!write_set || !table || !len)
+		return -EINVAL;
+
+	return write_set(to_primary_dsi(ctx), table, len, false);
+}
+
+void nt36532_pre_kickoff(struct drm_panel *panel, nt36532_write_set_fn *write_set)
+{
+	struct nt36532 *ctx;
+	struct drm_crtc *crtc = NULL;
+	u8 stage1;
+	int ret;
+
+	if (IS_ERR_OR_NULL(panel) || panel->funcs != &nt36532_panel_funcs)
+		return;
+	ctx = to_nt36532(panel);
+	mutex_lock(&ctx->lock);
+	stage1 = ctx->pre_kickoff_stage1;
+	ctx->pre_kickoff_stage1 = 0;
+	mutex_unlock(&ctx->lock);
+	/* To-120 stage 1 is a stock no-op. Only pen-disable (2) is sent. */
+	if (stage1 != 2)
+		return;
+
+	if (ctx->connector && ctx->connector->state)
+		crtc = ctx->connector->state->crtc;
+
+	/*
+	 * Android CONFIG_ARCH_LAPIS kickoff:
+	 *   wait-active -> stage1 -> wait-vblank -> wait-active -> CTL flush
+	 * msm_dsi_manager_pre_kickoff() performs the wait-vblank + 500 us
+	 * immediately after this returns, right before TIMING_FLUSH.
+	 */
+	if (crtc) {
+		drm_crtc_wait_one_vblank(crtc);
+		usleep_range(500, 550);
+	}
+
+	mutex_lock(&ctx->lock);
+	nt36532_trace_ctx(ctx, "pre-kickoff stage1 to-144");
+	ret = nt36532_send_dfps(ctx, write_set, ctx->panel_info->to_144,
+				ctx->panel_info->to_144_len);
+	/* pen_disable keeps 0x78=0x80 (never 0x00). */
+	if (!ret)
+		ctx->gate_believed = 0x80;
+	mutex_unlock(&ctx->lock);
+
+	if (ret) {
+		/*
+		 * Keep post_kickoff_enable_touch so stage3 can still try to
+		 * re-arm the gate. Clear only the mode commit index.
+		 */
+		ctx->post_kickoff_mode_plus_one = 0;
+		ctx->programmed_index = -1;
+		ctx->force_reset = true;
+		dev_err(&ctx->dsi[0]->dev, "Pre-kickoff stage1 failed: %d\n", ret);
+	}
+}
+EXPORT_SYMBOL_GPL(nt36532_pre_kickoff);
+
+void nt36532_post_kickoff(struct drm_panel *panel, nt36532_write_set_fn *write_set)
+{
+	struct nt36532 *ctx;
+	int index, ret = 0;
+	bool enable_touch;
+	bool to_120 = false;
+
+	if (IS_ERR_OR_NULL(panel) || panel->funcs != &nt36532_panel_funcs)
+		return;
+	ctx = to_nt36532(panel);
+	mutex_lock(&ctx->lock);
+	if (!ctx->post_kickoff_mode_plus_one && !ctx->post_kickoff_enable_touch) {
+		mutex_unlock(&ctx->lock);
+		return;
+	}
+
+	index = ctx->post_kickoff_mode_plus_one ?
+		ctx->post_kickoff_mode_plus_one - 1 : ctx->programmed_index;
+	enable_touch = ctx->post_kickoff_enable_touch;
+	ctx->post_kickoff_mode_plus_one = 0;
+	ctx->post_kickoff_enable_touch = false;
+
+	if (index >= 0 && index < ctx->panel_info->num_modes)
+		to_120 = nt36532_mode_allows_pen(&ctx->panel_info->modes[index]);
+
+	/*
+	 * 144->120 sends others-switch (b2=0x91 b3=0x40). Toward 144 the
+	 * gate is armed one vblank later.
+	 */
+	if (to_120) {
+		nt36532_trace_ctx(ctx, "post-kickoff 120 commit");
+		ret = nt36532_send_dfps(ctx, write_set, ctx->panel_info->to_120,
+					ctx->panel_info->to_120_len);
+		if (!ret) {
+			ctx->programmed_index = index;
+			nt36532_trace_ctx(ctx, "seamless stage2 b3=0x40");
+		}
+	}
+	mutex_unlock(&ctx->lock);
+
+	if (!ret && enable_touch && !to_120 &&
+	    ctx->connector && ctx->connector->state &&
+	    ctx->connector->state->crtc) {
+		drm_crtc_wait_one_vblank(ctx->connector->state->crtc);
+		usleep_range(500, 550);
+	}
+
+	if (!ret && enable_touch) {
+		mutex_lock(&ctx->lock);
+		nt36532_trace_ctx(ctx, "post-kickoff enable-touch");
+		ret = nt36532_send_dfps(ctx, write_set,
+					ctx->panel_info->enable_touch,
+					ctx->panel_info->enable_touch_len);
+		if (!ret) {
+			ctx->gate_believed = 0x80;
+			if (index >= 0)
+				ctx->programmed_index = index;
+			nt36532_trace_ctx(ctx, "seamless stage3 gate 0x80");
+		}
+		mutex_unlock(&ctx->lock);
+	}
+	if (ret) {
+		ctx->programmed_index = -1;
+		ctx->force_reset = true;
+		dev_err(&ctx->dsi[0]->dev, "Post-kickoff refresh failed: %d\n", ret);
+		return;
+	}
+
+	if (READ_ONCE(ctx->backlight_pending))
+		schedule_work(&ctx->backlight_work);
+}
+EXPORT_SYMBOL_GPL(nt36532_post_kickoff);
+
+
 
 static int csot_init_sequence(struct nt36532 *ctx)
 {
@@ -1074,9 +1438,9 @@ static int csot_init_sequence(struct nt36532 *ctx)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 	unsigned int mode_index;
 
-	mode_index = ctx->pending_index >= 0 ?
-		     ctx->pending_index : nt36532_get_current_mode(ctx);
+	mode_index = nt36532_target_index(ctx);
 	mode = &ctx->panel_info->modes[mode_index];
+	ctx->gate_believed = 0;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x22);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
@@ -1211,6 +1575,7 @@ static int csot_init_sequence(struct nt36532 *ctx)
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb3, mode->refresh_b3);
 
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
+	ctx->gate_believed = 0;
 	mipi_dsi_msleep(&dsi_ctx, 120);
 
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
@@ -1230,9 +1595,9 @@ static int lapis_tianma_init_sequence(struct nt36532 *ctx)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 	unsigned int mode_index;
 
-	mode_index = ctx->pending_index >= 0 ?
-		     ctx->pending_index : nt36532_get_current_mode(ctx);
+	mode_index = nt36532_target_index(ctx);
 	mode = &ctx->panel_info->modes[mode_index];
+	ctx->gate_believed = 0;
 
 	/* Unlock extended register pages */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
@@ -1368,6 +1733,7 @@ static int lapis_tianma_init_sequence(struct nt36532 *ctx)
 	nt36532_write_dsc(ctx, &dsi_ctx);
 
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
+	ctx->gate_believed = 0;
 	mipi_dsi_msleep(&dsi_ctx, 105);
 
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
@@ -1375,6 +1741,7 @@ static int lapis_tianma_init_sequence(struct nt36532 *ctx)
 
 	if (!nt36532_mode_allows_pen(mode)) {
 		nt36532_pen_enable_touch(&dsi_ctx, false);
+		ctx->gate_believed = 0x80;
 	} else {
 		/* Relock extended register pages */
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
@@ -1398,9 +1765,9 @@ static int lapis_boe_init_sequence(struct nt36532 *ctx)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 	unsigned int mode_index;
 
-	mode_index = ctx->pending_index >= 0 ?
-		     ctx->pending_index : nt36532_get_current_mode(ctx);
+	mode_index = nt36532_target_index(ctx);
 	mode = &ctx->panel_info->modes[mode_index];
+	ctx->gate_believed = 0;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
@@ -1509,6 +1876,7 @@ static int lapis_boe_init_sequence(struct nt36532 *ctx)
 	nt36532_write_dsc(ctx, &dsi_ctx);
 
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
+	ctx->gate_believed = 0;
 	mipi_dsi_msleep(&dsi_ctx, 105);
 
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
@@ -1516,6 +1884,7 @@ static int lapis_boe_init_sequence(struct nt36532 *ctx)
 
 	if (!nt36532_mode_allows_pen(mode)) {
 		nt36532_pen_enable_touch(&dsi_ctx, true);
+		ctx->gate_believed = 0x80;
 	} else {
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
@@ -1579,16 +1948,17 @@ static const struct nt36532_panel_mode csot_modes[] = {
 };
 
 /*
- * 120 Hz is first and preferred. 144/90 Hz use the short HFP and the DRM
- * clock whose compressed pclk matches 120 Hz, so the PLL does not move.
- * 60/30 Hz only stretch VFP and stay on LAPIS_CLOCK_KHZ.
+ * 120 Hz stays first and preferred, on the pen page, so the greeter keeps
+ * touch. 60 and 30 only stretch VFP on that page. 144 and 90 are the short
+ * porch (HFP 37, page 0x80). Same-page changes are the caihong VFP switch.
+ * A page change is not seamless.
  */
 static const struct nt36532_panel_mode lapis_modes[] = {
-	/* 120 Hz */
+	/* 120 Hz, preferred */
 	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 139, 26, 0x91, 0x40),
-	/* 144 Hz panel page. Same bit clock as 120 Hz, shorter line. */
+	/* 144 Hz */
 	LAPIS_DISPLAY_MODE_HZ(LAPIS_CLOCK_144_KHZ, 37, 26, 0x80, 0x00, 144),
-	/* 90 Hz panel mode. Same bit clock, short HFP, long VFP. */
+	/* 90 Hz */
 	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_144_KHZ, 37, 1256, 0x80, 0x00),
 	/* 60 Hz */
 	LAPIS_DISPLAY_MODE(LAPIS_CLOCK_KHZ, 139, 2076, 0x91, 0x40),
@@ -1802,9 +2172,16 @@ static const struct panel_info lapis_tianma_panel_info = {
 	.dsc_cfg = &lapis_dsc_cfg,
 	.reset = lapis_reset,
 	.init_sequence = lapis_tianma_init_sequence,
+	.stage_120_after_kickoff = true,
 	.is_dual_dsi = true,
 	.lock_cmd_page = true,
 	.dsc_ctrl = 0x83,
+	.to_120 = tianma_others_switch,
+	.to_120_len = ARRAY_SIZE(tianma_others_switch),
+	.to_144 = tianma_pen_disable_control,
+	.to_144_len = ARRAY_SIZE(tianma_pen_disable_control),
+	.enable_touch = tianma_pen_enable_touch_cmd,
+	.enable_touch_len = ARRAY_SIZE(tianma_pen_enable_touch_cmd),
 };
 
 static const struct panel_info lapis_boe_panel_info = {
@@ -1822,9 +2199,16 @@ static const struct panel_info lapis_boe_panel_info = {
 	.dsc_cfg = &lapis_dsc_cfg,
 	.reset = lapis_reset,
 	.init_sequence = lapis_boe_init_sequence,
+	.stage_120_after_kickoff = true,
 	.is_dual_dsi = true,
 	.lock_cmd_page = true,
 	.dsc_ctrl = 0x03,
+	.to_120 = boe_others_switch,
+	.to_120_len = ARRAY_SIZE(boe_others_switch),
+	.to_144 = boe_pen_disable_control,
+	.to_144_len = ARRAY_SIZE(boe_pen_disable_control),
+	.enable_touch = boe_pen_enable_touch_cmd,
+	.enable_touch_len = ARRAY_SIZE(boe_pen_enable_touch_cmd),
 };
 
 static const struct panel_info *nt36532_lapis_from_id_gpio(struct device *dev)

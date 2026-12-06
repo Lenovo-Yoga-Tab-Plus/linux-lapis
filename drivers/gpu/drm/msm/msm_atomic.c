@@ -237,7 +237,8 @@ static bool msm_atomic_is_seamless_mode_switch(
 	return has_modeset;
 }
 
-static void msm_atomic_disable_timing_db(struct drm_atomic_commit *state)
+static void msm_atomic_for_each_modeset_encoder(struct drm_atomic_commit *state,
+					       void (*fn)(struct drm_encoder *))
 {
 	struct drm_connector_state *new_conn_state;
 	struct drm_connector *connector;
@@ -248,8 +249,18 @@ static void msm_atomic_disable_timing_db(struct drm_atomic_commit *state)
 		    !new_conn_state->crtc->state->mode_changed)
 			continue;
 
-		msm_dsi_manager_disable_timing_db(new_conn_state->best_encoder);
+		fn(new_conn_state->best_encoder);
 	}
+}
+
+static void msm_atomic_disable_timing_db(struct drm_atomic_commit *state)
+{
+	msm_atomic_for_each_modeset_encoder(state, msm_dsi_manager_disable_timing_db);
+}
+
+static void msm_atomic_flush_dsi_timing(struct drm_atomic_commit *state)
+{
+	msm_atomic_for_each_modeset_encoder(state, msm_dsi_manager_pre_kickoff);
 }
 
 static bool msm_atomic_mode_switch_failed(struct drm_atomic_commit *state)
@@ -396,10 +407,21 @@ fallback:
 	vblank_get(kms, crtc_mask);
 
 	/*
+	 * Latch the DSI shadow porch in this kickoff, with the DPU flush.
+	 * Doing it in pre_enable leaves the 144 Hz page on the 120 Hz line.
+	 */
+	msm_atomic_flush_dsi_timing(state);
+
+	/*
 	 * Flush hardware updates:
 	 */
 	trace_msm_atomic_flush_commit(crtc_mask);
 	kms->funcs->flush_commit(kms, crtc_mask);
+	/*
+	 * Stock stage 2. The porch flush has been issued and the frame has
+	 * not been waited out yet, so 0xb2/0xb3 land on that same vsync.
+	 */
+	msm_atomic_for_each_modeset_encoder(state, msm_dsi_manager_post_kickoff);
 	unlock_crtcs(kms, crtc_mask);
 	/*
 	 * Wait for flush to complete:
@@ -407,8 +429,8 @@ fallback:
 	trace_msm_atomic_wait_flush_start(crtc_mask);
 	kms->funcs->wait_flush(kms, crtc_mask);
 	trace_msm_atomic_wait_flush_finish(crtc_mask);
-	if (seamless)
-		msm_atomic_disable_timing_db(state);
+	/* The shadow porch has been kicked with this flush. Drop the double-buffer. */
+	msm_atomic_disable_timing_db(state);
 
 	vblank_put(kms, crtc_mask);
 

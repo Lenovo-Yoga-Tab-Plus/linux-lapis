@@ -304,6 +304,7 @@ static const struct of_device_id pmic_glink_child_match[] = {
 
 static int pmic_glink_probe(struct platform_device *pdev)
 {
+	struct device_node *child;
 	struct pdr_service *service;
 	struct pmic_glink *pg;
 	int ret;
@@ -357,22 +358,36 @@ static int pmic_glink_probe(struct platform_device *pdev)
 		}
 	}
 
-	/*
-	 * Board-specific siblings such as the lapis pen charger live under
-	 * this node. Populate only matching children so usb-c-connector is
-	 * left as a fwnode for UCSI/altmode.
-	 */
-	ret = of_platform_populate(pdev->dev.of_node, pmic_glink_child_match,
-				   NULL, &pdev->dev);
-	if (ret)
-		goto out_release_aux_devices;
-
 	mutex_lock(&__pmic_glink_lock);
 	__pmic_glink = pg;
 	mutex_unlock(&__pmic_glink_lock);
 
+	/*
+	 * Board-specific siblings such as the lapis pen charger live under
+	 * this node. Instantiate only matching children so usb-c-connector is
+	 * left as a fwnode for UCSI/altmode instead of becoming a spurious
+	 * platform_device.
+	 */
+	for_each_available_child_of_node(pdev->dev.of_node, child) {
+		if (!of_match_node(pmic_glink_child_match, child))
+			continue;
+		if (of_node_check_flag(child, OF_POPULATED))
+			continue;
+		if (!of_platform_device_create(child, NULL, &pdev->dev)) {
+			of_node_put(child);
+			ret = -ENOMEM;
+			goto out_depopulate;
+		}
+	}
+
 	return 0;
 
+out_depopulate:
+	of_platform_depopulate(&pdev->dev);
+	mutex_lock(&__pmic_glink_lock);
+	if (__pmic_glink == pg)
+		__pmic_glink = NULL;
+	mutex_unlock(&__pmic_glink_lock);
 out_release_aux_devices:
 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_BATT))
 		pmic_glink_del_aux_device(pg, &pg->ps_aux);

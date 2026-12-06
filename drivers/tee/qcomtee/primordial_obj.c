@@ -70,8 +70,8 @@ qcomtee_primordial_obj_dispatch(struct qcomtee_object_invoke_ctx *oic,
 		    args[1].type != QCOMTEE_ARG_TYPE_IO ||
 		    args[2].type != QCOMTEE_ARG_TYPE_OO ||
 		    args[0].b.size < sizeof(struct qcomtee_mapping_info)) {
-			pr_info("primordial MAP_REGION bad args len=%d\n",
-				qcomtee_args_len(args));
+			pr_debug("primordial MAP_REGION bad args len=%d\n",
+				 qcomtee_args_len(args));
 			err = -EINVAL;
 			break;
 		}
@@ -83,8 +83,8 @@ qcomtee_primordial_obj_dispatch(struct qcomtee_object_invoke_ctx *oic,
 				       &map_info->paddr, &map_info->len,
 				       &map_info->perms);
 
-		pr_info("MAP_REGION paddr=%llx len=%llx perms=%x\n",
-			map_info->paddr, map_info->len, map_info->perms);
+		pr_debug("MAP_REGION paddr=%llx len=%llx perms=%x\n",
+			 map_info->paddr, map_info->len, map_info->perms);
 
 		args[2].o = map_object;
 		/* One output object; pass it for cleanup to notify. */
@@ -94,12 +94,12 @@ qcomtee_primordial_obj_dispatch(struct qcomtee_object_invoke_ctx *oic,
 
 		break;
 	default:
-		pr_info("primordial CB op=%u args_len=%d (unimplemented)\n",
-			op, qcomtee_args_len(args));
+		pr_debug("primordial CB op=%u args_len=%d (unimplemented)\n",
+			 op, qcomtee_args_len(args));
 		err = -EINVAL;
 	}
 
-	pr_info("primordial CB op=%u -> %d\n", op, err);
+	pr_debug("primordial CB op=%u -> %d\n", op, err);
 	return err;
 }
 
@@ -111,8 +111,8 @@ static void qcomtee_primordial_obj_notify(struct qcomtee_object_invoke_ctx *oic,
 	struct qcomtee_object *object = oic->data;
 
 	if (err)
-		pr_info("primordial notify err=%d (QTEE rejected CB response)\n",
-			err);
+		pr_debug("primordial notify err=%d (QTEE rejected CB response)\n",
+			 err);
 
 	/* If err, QTEE did not obtain mapping object. Drop it. */
 	if (object && err)

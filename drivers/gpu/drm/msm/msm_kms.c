@@ -266,7 +266,7 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	struct drm_device *ddev = priv->dev;
 	struct msm_kms *kms = priv->kms;
 	struct drm_crtc *crtc;
-	int ret;
+	int i, ret;
 
 	/* the fw fb could be anywhere in memory */
 	ret = aperture_remove_all_conflicting_devices(drv->name);
@@ -332,6 +332,9 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	}
 
 	drm_mode_config_reset(ddev);
+
+	for (i = 0; i < ARRAY_SIZE(kms->dsi); i++)
+		msm_dsi_connector_late_init(kms->dsi[i]);
 
 	return 0;
 
