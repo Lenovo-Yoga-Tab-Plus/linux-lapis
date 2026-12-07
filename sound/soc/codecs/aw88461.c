@@ -361,6 +361,7 @@ static int aw88461_trigger(struct snd_pcm_substream *substream, int cmd,
 			   struct snd_soc_dai *dai)
 {
 	struct aw88461 *aw = snd_soc_component_get_drvdata(dai->component);
+	bool start;
 
 	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
@@ -368,23 +369,34 @@ static int aw88461_trigger(struct snd_pcm_substream *substream, int cmd,
 	/*
 	 * The AW88461 PLL needs the Secondary TDM0 clock already running, so
 	 * startup cannot happen in prepare/mute_stream before trigger(START).
-	 * Defer the sleeping I2C sequencing to a work item instead.
+	 * On nonatomic PCM links (such as Q6APM), run synchronously so all
+	 * amplifiers lock and unmute before audio starts flowing; otherwise
+	 * defer the sleeping I2C sequencing to a work item.
 	 */
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		atomic_set(&aw->stream_on, 1);
-		queue_work(system_dfl_wq, &aw->stream_work);
+		start = true;
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		atomic_set(&aw->stream_on, 0);
-		queue_work(system_dfl_wq, &aw->stream_work);
+		start = false;
 		break;
 	default:
 		return -EINVAL;
+	}
+
+	atomic_set(&aw->stream_on, start ? 1 : 0);
+	if (substream->pcm->nonatomic) {
+		guard(mutex)(&aw->lock);
+		if (start)
+			aw88461_start(aw);
+		else
+			aw88461_dev_stop(aw);
+	} else {
+		queue_work(system_dfl_wq, &aw->stream_work);
 	}
 
 	return 0;
