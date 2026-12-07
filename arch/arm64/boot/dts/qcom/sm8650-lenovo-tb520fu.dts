@@ -1729,6 +1729,8 @@
 		assigned-clock-rates = <19200000>;
 		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
 		reset-gpios = <&tlmm 15 GPIO_ACTIVE_LOW>;
+		leds = <&privacy_indicator>;
+		led-names = "privacy";
 		pinctrl-0 = <&cam1_default>, <&cam1_reset_active>;
 		pinctrl-1 = <&cam1_sleep>, <&cam1_reset_suspend>;
 		pinctrl-names = "default", "sleep";

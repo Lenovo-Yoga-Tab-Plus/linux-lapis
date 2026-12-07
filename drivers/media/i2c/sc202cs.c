@@ -46,6 +46,28 @@
  * exposure in half-line units, so this is 618 lines.
  */
 #define SC202CS_EXPOSURE_DEFAULT 618
+/*
+ * Gain in 1024 = 1x linear units (matching libcamera CameraSensorHelper).
+ * Coarse analogue gain is in 0x3e09 (1x..16x) and fine gain is in 0x3e07
+ * (0x80..0xff = 1.0x..1.992x), recovered from stock CamX
+ * com.qti.sensor.lapis_lce_sc202cs_macro.so.
+ */
+#define SC202CS_GAIN_MIN	1024
+#define SC202CS_GAIN_MAX	32640
+#define SC202CS_GAIN_DEFAULT	(8 * SC202CS_GAIN_MIN)
+
+struct sc202cs_gain_step {
+	u32 gain;
+	u8 coarse;
+};
+
+static const struct sc202cs_gain_step sc202cs_gain_steps[] = {
+	{ 1024, 0x00 },
+	{ 2048, 0x01 },
+	{ 4096, 0x03 },
+	{ 8192, 0x07 },
+	{ 16384, 0x0f },
+};
 
 static const s64 sc202cs_link_freq_menu[] = {
 	SC202CS_LINK_FREQ,
@@ -68,6 +90,7 @@ struct sc202cs {
 	struct regmap *regmap;
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *gain;
 	struct v4l2_ctrl *vblank;
 	struct mutex mutex;
 	bool streaming;
@@ -150,6 +173,28 @@ static int sc202cs_write_exposure(struct sc202cs *sc, unsigned int exposure)
 	return cci_multi_reg_write(sc->regmap, regs, ARRAY_SIZE(regs), NULL);
 }
 
+static int sc202cs_write_gain(struct sc202cs *sc, unsigned int gain)
+{
+	const struct sc202cs_gain_step *step = &sc202cs_gain_steps[0];
+	struct cci_reg_sequence regs[2];
+	unsigned int fine;
+	unsigned int i;
+
+	for (i = 1; i < ARRAY_SIZE(sc202cs_gain_steps); i++) {
+		if (gain < sc202cs_gain_steps[i].gain)
+			break;
+		step = &sc202cs_gain_steps[i];
+	}
+
+	fine = (gain * 128 + step->gain / 2) / step->gain;
+	regs[0].reg = CCI_REG8(0x3e09);
+	regs[0].val = step->coarse;
+	regs[1].reg = CCI_REG8(0x3e07);
+	regs[1].val = clamp_val(fine, 0x80, 0xff);
+
+	return cci_multi_reg_write(sc->regmap, regs, ARRAY_SIZE(regs), NULL);
+}
+
 static int sc202cs_write_vblank(struct sc202cs *sc, unsigned int vblank)
 {
 	return cci_write(sc->regmap, SC202CS_REG_VTS,
@@ -184,8 +229,7 @@ static int sc202cs_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = sc202cs_write_exposure(sc, ctrl->val);
 		break;
 	case V4L2_CID_ANALOGUE_GAIN:
-		/* No gain map for this sensor; accepting the set keeps exposure updates. */
-		ret = 0;
+		ret = sc202cs_write_gain(sc, ctrl->val);
 		break;
 	default:
 		ret = 0;
@@ -233,12 +277,9 @@ static int sc202cs_init_controls(struct sc202cs *sc)
 					 V4L2_CID_EXPOSURE, SC202CS_EXPOSURE_MIN,
 					 SC202CS_EXPOSURE_MAX, 1,
 					 SC202CS_EXPOSURE_DEFAULT);
-	/*
-	 * The CamX table writes 0x3e09 once and this tree has no gain map for
-	 * the SC202CS, so analogue gain stays at that programmed value.
-	 */
-	v4l2_ctrl_new_std(&sc->ctrls, &sc202cs_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-			  1024, 1024, 1, 1024);
+	sc->gain = v4l2_ctrl_new_std(&sc->ctrls, &sc202cs_ctrl_ops,
+				     V4L2_CID_ANALOGUE_GAIN, SC202CS_GAIN_MIN,
+				     SC202CS_GAIN_MAX, 1, SC202CS_GAIN_DEFAULT);
 	ret = v4l2_fwnode_device_parse(sc->dev, &props);
 	if (ret)
 		goto free_ctrls;
@@ -349,12 +390,16 @@ static int sc202cs_set_stream(struct v4l2_subdev *sd, int enable)
 	if (ret)
 		goto err;
 
-	/* Apply any cached vblank and exposure before streaming starts. */
+	/* Apply any cached vblank, exposure and gain before streaming starts. */
 	ret = sc202cs_write_vblank(sc, sc->vblank->val);
 	if (ret)
 		goto err;
 
 	ret = sc202cs_write_exposure(sc, sc->exposure->val);
+	if (ret)
+		goto err;
+
+	ret = sc202cs_write_gain(sc, sc->gain->val);
 	if (ret)
 		goto err;
 
