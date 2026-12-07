@@ -1710,8 +1710,7 @@
 /*
  * Rear macro: SmartSens SC202CS, 1600x1200, one MIPI lane, on CCI0
  * master 1, CSIPHY1, MCLK1 @ GPIO101, reset GPIO15, WL2868C rails.
- * Link clock is the published 360 MHz setting scaled from 24 MHz
- * MCLK to the stock 19.2 MHz clock.
+ * Stock 19.2 MHz MCLK produces a 72 MHz pixel clock (360 MHz link clock).
  */
 &cci0_i2c1 {
 	#address-cells = <1>;
@@ -1743,7 +1742,7 @@
 			lapis_macro_cam_ep: endpoint {
 				clock-lanes = <7>;
 				data-lanes = <0>;
-				link-frequencies = /bits/ 64 <288000000>;
+				link-frequencies = /bits/ 64 <360000000>;
 				remote-endpoint = <&lapis_csiphy1_ep>;
 			};
 		};

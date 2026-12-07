@@ -5,8 +5,8 @@
  * Wiring (CamX dump plus a live probe): CCI0 master 1, 7-bit 0x36,
  * chip id 0xeb52, MCLK1 (GPIO101), reset GPIO15, CSIPHY1. Rails are
  * WL2868C LDO7 1.8 V, LDO2 1.2 V and LDO6 2.8 V. One MIPI lane,
- * 1600x1200 RAW10. The CamX common table is the published 24 MHz-MCLK
- * setting; this board's MCLK is 19.2 MHz, so the link clock is 288 MHz.
+ * 1600x1200 RAW10. Stock CamX runs the sensor at 19.2 MHz MCLK with a
+ * 72 MHz pixel clock (360 MHz MIPI link clock, ~30.3 fps).
  */
 
 #include <linux/clk.h>
@@ -35,17 +35,14 @@
 #define SC202CS_VTS		0x04da
 #define SC202CS_VTS_MAX		0x7fff
 #define SC202CS_REG_VTS		CCI_REG16(0x320e)
-#define SC202CS_LINK_FREQ	288000000ULL
-/* One RAW10 lane. The link frequency is the per-lane symbol rate. */
+#define SC202CS_LINK_FREQ	360000000ULL
+/* One RAW10 lane (matches CamX vt_pixel_clk = 72 MHz and live 30.3 fps timing). */
 #define SC202CS_PIXEL_RATE	(SC202CS_LINK_FREQ * 2 / 10)
 #define SC202CS_EXPOSURE_MIN	1
-#define SC202CS_EXPOSURE_MARGIN	4
+#define SC202CS_EXPOSURE_MARGIN	8
 #define SC202CS_EXPOSURE_MAX	(SC202CS_VTS - SC202CS_EXPOSURE_MARGIN)
-/*
- * Table bytes 0x3e00=0x00, 0x3e01=0x4d, 0x3e02=0x40. SmartSens stores the
- * exposure in half-line units, so this is 618 lines.
- */
-#define SC202CS_EXPOSURE_DEFAULT 618
+/* 30.0 ms at 72 MHz pixel clock / 1912 HTS (3 x 10 ms for 50 Hz anti-banding). */
+#define SC202CS_EXPOSURE_DEFAULT 1130
 /*
  * Gain in 1024 = 1x linear units (matching libcamera CameraSensorHelper).
  * Coarse analogue gain is in 0x3e09 (1x..16x) and fine gain is in 0x3e07
@@ -162,12 +159,15 @@ static int sc202cs_get_selection(struct v4l2_subdev *sd,
 
 static int sc202cs_write_exposure(struct sc202cs *sc, unsigned int exposure)
 {
-	/* Same half-line packing as the other SmartSens sensors in this tree. */
-	unsigned int value = exposure << 1;
+	/*
+	 * Stock CamX com.qti.sensor.lapis_lce_sc202cs_macro.so writes lineCount
+	 * directly into 0x3e00..0x3e02 shifted left by 4 bits (full-line units,
+	 * not half-lines).
+	 */
 	const struct cci_reg_sequence regs[] = {
-		{ CCI_REG8(0x3e00), (value >> 12) & 0x0f },
-		{ CCI_REG8(0x3e01), (value >> 4) & 0xff },
-		{ CCI_REG8(0x3e02), (value & 0x0f) << 4 },
+		{ CCI_REG8(0x3e00), (exposure >> 12) & 0x0f },
+		{ CCI_REG8(0x3e01), (exposure >> 4) & 0xff },
+		{ CCI_REG8(0x3e02), (exposure & 0x0f) << 4 },
 	};
 
 	return cci_multi_reg_write(sc->regmap, regs, ARRAY_SIZE(regs), NULL);
