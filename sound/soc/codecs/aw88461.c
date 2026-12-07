@@ -92,6 +92,7 @@ struct aw88461 {
 	unsigned int mute_st;
 	unsigned int txen_st;
 	bool phase_sync;
+	bool regs_ready;
 };
 
 static const struct regmap_config aw88461_regmap_config = {
@@ -225,14 +226,23 @@ static int aw88461_reg_update(struct aw88461 *aw)
 	int ret;
 
 	if (aw->phase_sync) {
+		if (aw->regs_ready && aw_dev->prof_cur == aw_dev->prof_index)
+			return 0;
 		ret = regmap_write(aw->regmap, AW88461_ID_REG, AW88461_SOFT_RESET_VALUE);
 		if (ret)
 			return ret;
-		return aw88461_prof_reg_update(aw);
+		ret = aw88461_prof_reg_update(aw);
+		if (!ret)
+			aw->regs_ready = true;
+		return ret;
 	}
 
-	if (aw_dev->prof_cur != aw_dev->prof_index)
-		return aw88461_prof_reg_update(aw);
+	if (aw_dev->prof_cur != aw_dev->prof_index) {
+		ret = aw88461_prof_reg_update(aw);
+		if (!ret)
+			aw->regs_ready = true;
+		return ret;
+	}
 
 	return 0;
 }
@@ -245,6 +255,8 @@ static void aw88461_dev_stop(struct aw88461 *aw)
 		return;
 
 	aw_dev->status = AW88461_PW_OFF;
+	if (aw->phase_sync)
+		aw->regs_ready = false;
 
 	aw88461_clear_int_status(aw);
 	aw88461_update(aw, AW88461_ULS_HMUTE, true);
@@ -324,11 +336,14 @@ static void aw88461_start(struct aw88461 *aw)
 
 	for (i = 0; i < AW88461_START_RETRIES; i++) {
 		ret = aw88461_reg_update(aw);
-		if (ret)
+		if (ret) {
+			aw->regs_ready = false;
 			continue;
+		}
 		ret = aw88461_dev_start(aw);
 		if (!ret)
 			return;
+		aw->regs_ready = false;
 	}
 
 	dev_err(aw->aw_pa->dev, "start failed: %d\n", ret);
@@ -355,6 +370,29 @@ static void aw88461_stream_work(struct work_struct *work)
 	else
 		aw88461_dev_stop(aw);
 	mutex_unlock(&aw->lock);
+}
+
+static int aw88461_prepare(struct snd_pcm_substream *substream,
+			   struct snd_soc_dai *dai)
+{
+	struct aw88461 *aw = snd_soc_component_get_drvdata(dai->component);
+
+	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
+		return 0;
+
+	if (aw->aw_pa->fw_status != AW88461_FW_OK ||
+	    aw->aw_pa->status == AW88461_PW_ON)
+		return 0;
+
+	/*
+	 * Preload the soft-reset + ACF profile registers before DMA starts so
+	 * trigger(START) only has to un-powerdown, lock the PLL, and unmute.
+	 */
+	guard(mutex)(&aw->lock);
+	if (aw->aw_pa->status == AW88461_PW_ON)
+		return 0;
+
+	return aw88461_reg_update(aw);
 }
 
 static int aw88461_trigger(struct snd_pcm_substream *substream, int cmd,
@@ -421,6 +459,7 @@ static int aw88461_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 static const struct snd_soc_dai_ops aw88461_dai_ops = {
 	.set_fmt = aw88461_set_fmt,
 	.set_tdm_slot = aw88461_set_tdm_slot,
+	.prepare = aw88461_prepare,
 	.trigger = aw88461_trigger,
 	.mute_stream = aw88461_mute_stream,
 };
@@ -616,6 +655,7 @@ static int aw88461_dev_init(struct aw88461 *aw)
 
 	aw_dev->status = AW88461_PW_ON;
 	aw88461_dev_stop(aw);
+	aw->regs_ready = true;
 
 	return 0;
 }
