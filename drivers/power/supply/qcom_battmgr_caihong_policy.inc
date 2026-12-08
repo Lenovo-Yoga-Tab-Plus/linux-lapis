@@ -7029,6 +7029,14 @@ static bool qcom_battmgr_caihong_handle_response(struct qcom_battmgr *battmgr,
 	    opcode != BATTMGR_USB_PROPERTY_SET)
 		return false;
 
+	/*
+	 * Only a OnePlus request in flight owns a battery SET response.
+	 * A Lenovo charge-enable write uses the same opcode and must reach
+	 * the SM8350 callback. USB SETs stay on the OnePlus path.
+	 */
+	if (opcode == BATTMGR_BAT_PROPERTY_SET && !battmgr->oneplus_ext_pending)
+		return false;
+
 	payload_len = len - sizeof(struct pmic_glink_hdr);
 	if (payload_len != sizeof(resp->intval)) {
 		dev_warn(battmgr->dev,

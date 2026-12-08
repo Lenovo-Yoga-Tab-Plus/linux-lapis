@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
 #include <linux/power/qcom_battmgr_caihong.h>
@@ -344,6 +345,10 @@ struct qcom_battmgr {
 #endif
 
 	bool service_up;
+	bool lenovo_charge_ext;
+	int charge_behaviour;
+	bool chg_ctrl_en_valid;
+	u32 chg_ctrl_en;
 
 	struct qcom_battmgr_info info;
 	struct qcom_battmgr_status status;
@@ -1518,6 +1523,10 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		case BATT_CHG_CTRL_END_THR:
 			battmgr->info.charge_ctrl_end = le32_to_cpu(resp->intval.value);
 			break;
+		case BATT_CHG_CTRL_EN:
+			battmgr->chg_ctrl_en = le32_to_cpu(resp->intval.value);
+			battmgr->chg_ctrl_en_valid = true;
+			break;
 		default:
 			if (!qcom_battmgr_caihong_battery_property_received(
 				    battmgr, property,
@@ -1602,6 +1611,10 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
 			break;
 		}
+		break;
+	case BATTMGR_BAT_PROPERTY_SET:
+		if (payload_len >= sizeof(resp->intval))
+			battmgr->error = le32_to_cpu(resp->intval.result);
 		break;
 	case BATTMGR_REQUEST_NOTIFICATION:
 	case BATTMGR_CHG_CTRL_LIMIT_EN:
@@ -1697,6 +1710,138 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
 };
 
 static char *qcom_battmgr_battery[] = { "battery" };
+
+/*
+ * Lenovo charge behaviour uses BATT_CHG_CTRL_EN (property 24, opcode 0x31).
+ * Opcode 0x60 is the pen-dock client on this tablet and is not a battery
+ * command. This kernel has no POWER_SUPPLY_CHARGE_BEHAVIOUR_BYPASS; inhibit
+ * is the charge-enable bit. A failed command leaves the cached behaviour
+ * unchanged, which starts at auto.
+ */
+static int qcom_battmgr_lenovo_read_chg_en(struct qcom_battmgr *battmgr)
+{
+	int ret;
+
+	battmgr->chg_ctrl_en_valid = false;
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					    BATT_CHG_CTRL_EN, 0);
+	if (ret || !battmgr->chg_ctrl_en_valid)
+		return ret < 0 ? ret : -EIO;
+
+	return 0;
+}
+
+static int qcom_battmgr_lenovo_behaviour_get(struct power_supply *psy,
+	const struct power_supply_ext *ext, void *data,
+	enum power_supply_property psp, union power_supply_propval *val)
+{
+	struct qcom_battmgr *battmgr = data;
+
+	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
+		return -EINVAL;
+
+	if (READ_ONCE(battmgr->service_up)) {
+		mutex_lock(&battmgr->lock);
+		if (!qcom_battmgr_lenovo_read_chg_en(battmgr)) {
+			if (battmgr->chg_ctrl_en)
+				battmgr->charge_behaviour =
+					POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+			else if (battmgr->charge_behaviour !=
+				 POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+				battmgr->charge_behaviour =
+					POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+		}
+		mutex_unlock(&battmgr->lock);
+	}
+
+	val->intval = battmgr->charge_behaviour;
+	return 0;
+}
+
+static int qcom_battmgr_lenovo_behaviour_set(struct power_supply *psy,
+	const struct power_supply_ext *ext, void *data,
+	enum power_supply_property psp, const union power_supply_propval *val)
+{
+	struct qcom_battmgr *battmgr = data;
+	u32 enable;
+	int ret;
+
+	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
+		return -EINVAL;
+	if (val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+	    val->intval != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+		return -EINVAL;
+	if (!READ_ONCE(battmgr->service_up))
+		return -EAGAIN;
+
+	enable = val->intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO ? 1 : 0;
+
+	mutex_lock(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+					    BATT_CHG_CTRL_EN, enable);
+	if (!ret) {
+		ret = qcom_battmgr_lenovo_read_chg_en(battmgr);
+		if (!ret && battmgr->chg_ctrl_en != enable)
+			ret = -EIO;
+	}
+	if (!ret)
+		battmgr->charge_behaviour = val->intval;
+	mutex_unlock(&battmgr->lock);
+
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+
+	power_supply_changed(battmgr->bat_psy);
+	return 0;
+}
+
+static int qcom_battmgr_lenovo_behaviour_writeable(struct power_supply *psy,
+	const struct power_supply_ext *ext, void *data, enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+}
+
+static const enum power_supply_property qcom_battmgr_lenovo_charge_props[] = {
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+};
+
+static const struct power_supply_ext qcom_battmgr_lenovo_charge_ext = {
+	.name = "lenovo-charge-control",
+	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
+		BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+	.properties = qcom_battmgr_lenovo_charge_props,
+	.num_properties = ARRAY_SIZE(qcom_battmgr_lenovo_charge_props),
+	.get_property = qcom_battmgr_lenovo_behaviour_get,
+	.set_property = qcom_battmgr_lenovo_behaviour_set,
+	.property_is_writeable = qcom_battmgr_lenovo_behaviour_writeable,
+};
+
+static int qcom_battmgr_lenovo_charge_register(struct qcom_battmgr *battmgr)
+{
+	int ret;
+
+	if (!of_machine_is_compatible("lenovo,tb520fu") || !battmgr->bat_psy)
+		return 0;
+
+	ret = power_supply_register_extension(battmgr->bat_psy,
+					      &qcom_battmgr_lenovo_charge_ext,
+					      battmgr->dev, battmgr);
+	if (ret)
+		return ret;
+
+	battmgr->lenovo_charge_ext = true;
+	return 0;
+}
+
+static void qcom_battmgr_lenovo_charge_unregister(struct qcom_battmgr *battmgr)
+{
+	if (!battmgr->lenovo_charge_ext)
+		return;
+
+	power_supply_unregister_extension(battmgr->bat_psy,
+					  &qcom_battmgr_lenovo_charge_ext);
+	battmgr->lenovo_charge_ext = false;
+}
 
 static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			      const struct auxiliary_device_id *id)
@@ -1810,7 +1955,15 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 
 	pmic_glink_client_register(battmgr->client);
 
-	return qcom_battmgr_caihong_register(battmgr);
+	ret = qcom_battmgr_caihong_register(battmgr);
+	if (ret)
+		return ret;
+
+	ret = qcom_battmgr_lenovo_charge_register(battmgr);
+	if (ret)
+		qcom_battmgr_caihong_remove(battmgr);
+
+	return ret;
 }
 
 static void qcom_battmgr_remove(struct auxiliary_device *adev)
@@ -1820,6 +1973,7 @@ static void qcom_battmgr_remove(struct auxiliary_device *adev)
 	if (!battmgr)
 		return;
 
+	qcom_battmgr_lenovo_charge_unregister(battmgr);
 	qcom_battmgr_caihong_remove(battmgr);
 	cancel_work_sync(&battmgr->enable_work);
 }
