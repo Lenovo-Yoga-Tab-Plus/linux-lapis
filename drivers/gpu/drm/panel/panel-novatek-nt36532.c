@@ -310,10 +310,6 @@ static int nt36532_prepare(struct drm_panel *panel)
 
 	ctx->force_reset = false;
 
-	ret = backlight_disable(ctx->backlight);
-	if (ret)
-		return ret;
-
 	/*
 	 * Probe leaves reset released, and the first init (the boot
 	 * greeter) powers the rails in that state, then pulses reset.
@@ -329,8 +325,21 @@ static int nt36532_prepare(struct drm_panel *panel)
 	if (ret < 0)
 		return ret;
 
-	/* ENP, 5 ms, ENN, after VDDIO/VDD/VCI and before the reset pulse. */
+	/*
+	 * ENP, 5 ms, ENN, after VDDIO/VDD/VCI and before the reset pulse.
+	 * bias_disable() also drops HWEN. The chip NACKs until this raises
+	 * it, so the backlight write cannot come first or prepare aborts
+	 * and resume leaves the glass dark.
+	 */
 	ktz8866_bias_enable();
+
+	ret = backlight_disable(ctx->backlight);
+	if (ret) {
+		ktz8866_bias_disable();
+		regulator_bulk_disable(nsupplies, ctx->supplies);
+		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+		return ret;
+	}
 
 	ctx->panel_info->reset(ctx);
 
