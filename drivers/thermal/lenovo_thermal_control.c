@@ -11,6 +11,7 @@
 #include <linux/kobject.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
@@ -18,6 +19,7 @@
 #define LENOVO_THERMAL_CONTROL_MAX 128
 
 struct lenovo_thermal_control {
+	struct mutex lock;
 	char control[LENOVO_THERMAL_CONTROL_MAX];
 	struct kobject *kobj;
 };
@@ -27,7 +29,13 @@ static struct lenovo_thermal_control *control_info;
 static ssize_t control_show(struct kobject *kobj, struct kobj_attribute *attr,
 			    char *buf)
 {
-	return sysfs_emit(buf, "%s\n", control_info->control);
+	ssize_t len;
+
+	mutex_lock(&control_info->lock);
+	len = sysfs_emit(buf, "%s\n", control_info->control);
+	mutex_unlock(&control_info->lock);
+
+	return len;
 }
 
 static ssize_t control_store(struct kobject *kobj, struct kobj_attribute *attr,
@@ -35,10 +43,12 @@ static ssize_t control_store(struct kobject *kobj, struct kobj_attribute *attr,
 {
 	size_t len = min(count, sizeof(control_info->control) - 1);
 
+	mutex_lock(&control_info->lock);
 	memcpy(control_info->control, buf, len);
 	control_info->control[len] = '\0';
 	if (len && control_info->control[len - 1] == '\n')
 		control_info->control[len - 1] = '\0';
+	mutex_unlock(&control_info->lock);
 
 	sysfs_notify(control_info->kobj, NULL, "control");
 	return count;
@@ -65,6 +75,8 @@ static int __init lenovo_thermal_control_init(void)
 	control_info = kzalloc(sizeof(*control_info), GFP_KERNEL);
 	if (!control_info)
 		return -ENOMEM;
+
+	mutex_init(&control_info->lock);
 
 	control_info->kobj = kobject_create_and_add("thermal", &cpu->kobj);
 	if (!control_info->kobj) {

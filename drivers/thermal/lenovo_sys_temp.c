@@ -11,6 +11,7 @@
 #include <linux/err.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -19,7 +20,10 @@
 
 #define LENOVO_SYS_TEMP_NAME_LENGTH 20
 
+struct lenovo_sys_temp_dev;
+
 struct lenovo_sys_temp_sensor {
+	struct lenovo_sys_temp_dev *sys;
 	struct thermal_zone_device *tz_dev;
 	const char *name;
 	int temp;
@@ -27,23 +31,34 @@ struct lenovo_sys_temp_sensor {
 
 struct lenovo_sys_temp_dev {
 	struct device *dev;
+	struct mutex lock;
 	int num_sensors;
 	int num_listeners;
 	struct lenovo_sys_temp_sensor *sensor;
 	struct lenovo_sys_temp_sensor *listener;
 	struct delayed_work work;
 	bool missing_warned;
+	bool valid;
 };
 
 static int lenovo_sys_temp_get(struct thermal_zone_device *tz, int *temp)
 {
 	struct lenovo_sys_temp_sensor *sensor = thermal_zone_device_priv(tz);
+	struct lenovo_sys_temp_dev *sys;
+	int ret = 0;
 
-	if (!sensor)
+	if (!sensor || !sensor->sys)
 		return -EINVAL;
 
-	*temp = sensor->temp;
-	return 0;
+	sys = sensor->sys;
+	mutex_lock(&sys->lock);
+	if (!sys->valid)
+		ret = -EAGAIN;
+	else
+		*temp = sensor->temp;
+	mutex_unlock(&sys->lock);
+
+	return ret;
 }
 
 static const struct thermal_zone_device_ops lenovo_sys_temp_ops = {
@@ -103,6 +118,7 @@ static void lenovo_sys_temp_compute(struct lenovo_sys_temp_dev *sys)
 			hbm = sys->listener[i].temp;
 	}
 
+	mutex_lock(&sys->lock);
 	for (i = 0; i < sys->num_sensors; i++) {
 		const char *name = sys->sensor[i].name;
 
@@ -119,6 +135,8 @@ static void lenovo_sys_temp_compute(struct lenovo_sys_temp_dev *sys)
 		else if (!strncasecmp(name, "hbm_temp", LENOVO_SYS_TEMP_NAME_LENGTH))
 			sys->sensor[i].temp = max(user_backright, hbm);
 	}
+	sys->valid = true;
+	mutex_unlock(&sys->lock);
 }
 
 static void lenovo_sys_temp_work(struct work_struct *work)
@@ -181,6 +199,7 @@ static int lenovo_sys_temp_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	sys->dev = &pdev->dev;
+	mutex_init(&sys->lock);
 	sys->num_sensors = num_sensors;
 	sys->num_listeners = num_listeners;
 	sys->sensor = devm_kcalloc(&pdev->dev, num_sensors, sizeof(*sys->sensor),
@@ -208,6 +227,7 @@ static int lenovo_sys_temp_probe(struct platform_device *pdev)
 		if (ret)
 			goto err_unregister;
 
+		sys->sensor[i].sys = sys;
 		tz = thermal_zone_device_register_with_trips(sys->sensor[i].name,
 							     NULL, 0,
 							     &sys->sensor[i],
