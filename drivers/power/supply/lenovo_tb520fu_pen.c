@@ -19,6 +19,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/pdr.h>
@@ -91,8 +92,11 @@ struct tb_pen {
 	struct input_dev *idev;
 	struct gpio_desc *enable;
 	struct gpio_descs *hall_gpios;
+	int *hall_irqs;
+	unsigned int num_hall_irqs;
 
 	struct mutex lock;		/* serialises requests and pen state */
+	struct mutex hall_lock;		/* serialises Hall GPIO scans and SW_PEN_INSERTED */
 	spinlock_t ack_lock;		/* protects the fields up to "halls" */
 	struct completion ack;
 	bool up, stopping, waiting;
@@ -533,6 +537,7 @@ static void pen_hall_scan(struct tb_pen *pen)
 	if (!pen->hall_gpios)
 		return;
 
+	mutex_lock(&pen->hall_lock);
 	for (i = 0; i < pen->hall_gpios->ndescs; i++) {
 		value = gpiod_get_value_cansleep(pen->hall_gpios->desc[i]);
 		if (value < 0) {
@@ -547,8 +552,10 @@ static void pen_hall_scan(struct tb_pen *pen)
 	}
 
 	/* Keep the previous mask if any GPIO read failed. */
-	if (err)
+	if (err) {
+		mutex_unlock(&pen->hall_lock);
 		return;
+	}
 
 	spin_lock_irqsave(&pen->ack_lock, flags);
 	pen->halls = halls;
@@ -560,6 +567,7 @@ static void pen_hall_scan(struct tb_pen *pen)
 		input_report_switch(pen->idev, SW_PEN_INSERTED, !!halls);
 		input_sync(pen->idev);
 	}
+	mutex_unlock(&pen->hall_lock);
 }
 
 static irqreturn_t pen_hall_irq(int irq, void *data)
@@ -622,6 +630,11 @@ static int pen_request_hall_irqs(struct tb_pen *pen)
 	struct gpio_descs *halls = pen->hall_gpios;
 	int i, irq, ret;
 
+	pen->hall_irqs = devm_kcalloc(dev, halls->ndescs,
+				      sizeof(*pen->hall_irqs), GFP_KERNEL);
+	if (!pen->hall_irqs)
+		return -ENOMEM;
+
 	for (i = 0; i < halls->ndescs; i++) {
 		irq = gpiod_to_irq(halls->desc[i]);
 		if (irq < 0)
@@ -633,9 +646,40 @@ static int pen_request_hall_irqs(struct tb_pen *pen)
 						"tb520fu-pen-hall", pen);
 		if (ret)
 			return dev_err_probe(dev, ret, "hall%d request\n", i);
+		pen->hall_irqs[i] = irq;
+		pen->num_hall_irqs = i + 1;
 	}
 	return 0;
 }
+
+static int pen_suspend(struct device *dev)
+{
+	struct tb_pen *pen = dev_get_drvdata(dev);
+	unsigned int i;
+
+	if (device_may_wakeup(dev)) {
+		for (i = 0; i < pen->num_hall_irqs; i++)
+			enable_irq_wake(pen->hall_irqs[i]);
+	}
+
+	return 0;
+}
+
+static int pen_resume(struct device *dev)
+{
+	struct tb_pen *pen = dev_get_drvdata(dev);
+	unsigned int i;
+
+	if (device_may_wakeup(dev)) {
+		for (i = 0; i < pen->num_hall_irqs; i++)
+			disable_irq_wake(pen->hall_irqs[i]);
+	}
+
+	pen_hall_scan(pen);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(pen_pm_ops, pen_suspend, pen_resume);
 
 static int pen_probe(struct platform_device *pdev)
 {
@@ -648,6 +692,7 @@ static int pen_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	pen->dev = dev;
 	mutex_init(&pen->lock);
+	mutex_init(&pen->hall_lock);
 	spin_lock_init(&pen->ack_lock);
 	init_completion(&pen->ack);
 	INIT_WORK(&pen->dock_work, pen_dock_work);
@@ -688,6 +733,7 @@ static int pen_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	device_init_wakeup(dev, true);
 	pen_hall_scan(pen);
 
 	mutex_lock(&pen_instance_lock);
@@ -729,6 +775,7 @@ static struct platform_driver pen_driver = {
 		.name = PEN_NAME,
 		.of_match_table = pen_of_match,
 		.dev_groups = pen_groups,
+		.pm = pm_sleep_ptr(&pen_pm_ops),
 	},
 };
 module_platform_driver(pen_driver);
