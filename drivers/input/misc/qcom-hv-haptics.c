@@ -1220,6 +1220,9 @@ static int haptics_get_closeloop_lra_period(
 		dev_dbg(chip->dev, "tlra_ol = %#x, tlra_cl_err_sts = %#x, cal_tlra_cl_sts = %#x\n",
 				tlra_ol, tlra_cl_err_sts, cal_tlra_cl_sts);
 
+		if (!cal_tlra_cl_sts || !tlra_ol)
+			return -ENODATA;
+
 		tmp = tlra_cl_err_sts * tlra_ol;
 		tmp *= TLRA_AUTO_RES_ERR_AUTO_CAL_STEP_PSEC;
 		tmp = div_u64(tmp, cal_tlra_cl_sts);
@@ -1255,6 +1258,9 @@ static int haptics_get_closeloop_lra_period(
 
 		dev_dbg(chip->dev, "last_good_tlra_cl_sts = %#x, cal_tlra_cl_sts = %#x\n",
 				last_good_tlra_cl_sts, cal_tlra_cl_sts);
+
+		if (!cal_tlra_cl_sts || !last_good_tlra_cl_sts)
+			return -ENODATA;
 
 		tmp = last_good_tlra_cl_sts * last_good_tlra_cl_sts;
 		tmp *= TLRA_AUTO_RES_AUTO_CAL_STEP_PSEC;
@@ -3220,7 +3226,7 @@ static int haptics_init_lra_period_config(struct haptics_chip *chip)
 	rc = haptics_get_closeloop_lra_period(chip, true);
 	if (!rc && chip->config.cl_t_lra_us != 0)
 		t_lra_us = chip->config.cl_t_lra_us;
-	else
+	else if (rc != -ENODATA)
 		dev_warn(chip->dev, "get closeloop LRA period failed, rc=%d\n", rc);
 
 	/* Config T_LRA */
