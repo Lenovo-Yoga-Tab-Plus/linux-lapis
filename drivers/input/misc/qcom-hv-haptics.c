@@ -6675,6 +6675,23 @@ static void haptics_remove(struct platform_device *pdev)
 {
 	struct haptics_chip *chip = dev_get_drvdata(&pdev->dev);
 
+	/*
+	 * Unregister external interfaces and stop IRQs first so no new work,
+	 * timers, or accesses to freed buffers can be scheduled during teardown.
+	 */
+	input_unregister_device(chip->input_dev);
+	unregister_hboost_event_notifier(&chip->hboost_nb);
+	class_unregister(&chip->hap_class);
+#ifdef CONFIG_DEBUG_FS
+	debugfs_remove_recursive(chip->debugfs_dir);
+#endif
+#ifdef CONFIG_RICHTAP_FOR_PMIC_ENABLE
+	misc_deregister(&richtap_misc);
+	g_richtap_ptr = NULL;
+#endif
+	if (chip->fifo_empty_irq > 0)
+		devm_free_irq(chip->dev, chip->fifo_empty_irq, chip);
+
 	hrtimer_cancel(&chip->hbst_off_timer);
 	cancel_work_sync(&chip->hbst_off_work);
 	cancel_delayed_work_sync(&chip->stop_work);
@@ -6687,18 +6704,11 @@ static void haptics_remove(struct platform_device *pdev)
 	if (chip->pbs_node)
 		of_node_put(chip->pbs_node);
 
-	unregister_hboost_event_notifier(&chip->hboost_nb);
-	class_unregister(&chip->hap_class);
-#ifdef CONFIG_DEBUG_FS
-	debugfs_remove_recursive(chip->debugfs_dir);
-#endif
-
 #ifdef CONFIG_RICHTAP_FOR_PMIC_ENABLE
 	kfree(chip->rtp_ptr);
 	free_pages((unsigned long)chip->start_buf, RICHTAP_MMAP_PAGE_ORDER);
 #endif //CONFIG_RICHTAP_FOR_PMIC_ENABLE
 
-	input_unregister_device(chip->input_dev);
 	dev_set_drvdata(chip->dev, NULL);
 }
 
