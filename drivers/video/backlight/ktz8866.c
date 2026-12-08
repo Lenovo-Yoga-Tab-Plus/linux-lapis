@@ -180,6 +180,7 @@ void ktz8866_bias_enable(void)
 	if (!priv)
 		return;
 
+	bl_ic_ktz8866_hw_en(true);
 	ktz8866_bias_program(priv);
 	gpiod_set_value_cansleep(priv->enp_gpio, 1);
 	msleep(5);
@@ -196,6 +197,7 @@ void ktz8866_bias_disable(void)
 	msleep(5);
 	gpiod_set_value_cansleep(priv->enp_gpio, 0);
 	msleep(5);
+	bl_ic_ktz8866_hw_en(false);
 }
 EXPORT_SYMBOL_GPL(ktz8866_bias_disable);
 
@@ -256,7 +258,9 @@ static int bl_ic_ktz8866_enable(struct ktz8866 *ktz, bool enable)
 			goto error;
 		/* Reg 0x15: HBM current limit (stock) or DT pwm-ramp fallback */
 		if (ktz->num_hbm_levels > 0) {
+			mutex_lock(&ktz->hbm_lock);
 			ret = ktz8866_hbm_apply(ktz);
+			mutex_unlock(&ktz->hbm_lock);
 			if (ret)
 				goto error;
 		} else if (ktz->pwm_ramp_time >= 0) {
@@ -444,33 +448,29 @@ static void ktz8866_parse_dt(struct ktz8866 *ktz)
 		device_property_read_bool(dev, "kinetic,lcd-bias-primary-only");
 }
 
-static void reg_dump(struct ktz8866 *ktz, char *buf)
-{
-	unsigned int val;
-	int i, cur;
-
-	for (cur = i = 0; i <= REG_MAX; ++i) {
-		regmap_read(ktz->regmap, i, &val);
-		cur += sprintf(buf + cur, "master[%02x]: %02x", i, val);
-		if (ktz->slave) {
-			regmap_read(ktz->slave->regmap, i, &val);
-			cur += sprintf(buf + cur, ", slave[%02x]: %02x", i, val);
-		}
-		cur += sprintf(buf + cur, "\n");
-	}
-}
-
-static char debug_buf[4096];
-static ssize_t reg_dump_show(struct device *dev,/* &i2c_client->dev */
+static ssize_t reg_dump_show(struct device *dev, /* &i2c_client->dev */
 			     struct device_attribute *attr,
 			     char *buf)
 {
 	struct backlight_device *bd = dev_get_drvdata(dev);
 	struct ktz8866 *ktz = bl_get_data(bd);
+	unsigned int val;
+	int i, len = 0;
 
-	reg_dump(ktz, debug_buf);
+	for (i = 0; i <= REG_MAX; ++i) {
+		val = 0;
+		regmap_read(ktz->regmap, i, &val);
+		len += sysfs_emit_at(buf, len, "master[%02x]: %02x", i, val);
+		if (ktz->slave) {
+			val = 0;
+			regmap_read(ktz->slave->regmap, i, &val);
+			len += sysfs_emit_at(buf, len, ", slave[%02x]: %02x",
+					     i, val);
+		}
+		len += sysfs_emit_at(buf, len, "\n");
+	}
 
-	return sysfs_emit(buf, "%s\n", debug_buf);
+	return len;
 }
 
 static DEVICE_ATTR_RO(reg_dump);
@@ -591,7 +591,9 @@ static int ktz8866_get_cur_state(struct thermal_cooling_device *cdev,
 {
 	struct ktz8866 *ktz = cdev->devdata;
 
+	mutex_lock(&ktz->hbm_lock);
 	*state = ktz->hbm_cool_state;
+	mutex_unlock(&ktz->hbm_lock);
 	return 0;
 }
 
@@ -628,16 +630,19 @@ static void ktz8866_hbm_init_from_hw(struct ktz8866 *ktz)
 	if (ktz->num_hbm_levels <= 0)
 		return;
 
+	mutex_lock(&ktz->hbm_lock);
 	regmap_read(ktz->regmap, PWM_RAMP_TIME, &val);
 	for (i = 0; i < ktz->num_hbm_levels; i++) {
 		if (ktz->hbm_levels[i] == val) {
 			ktz->hbm_level = i;
+			mutex_unlock(&ktz->hbm_lock);
 			return;
 		}
 	}
 	/* No match: keep level 0 and program it so both ICs agree. */
 	ktz->hbm_level = 0;
 	ktz8866_hbm_apply(ktz);
+	mutex_unlock(&ktz->hbm_lock);
 }
 
 static int ktz8866_probe(struct i2c_client *client)
