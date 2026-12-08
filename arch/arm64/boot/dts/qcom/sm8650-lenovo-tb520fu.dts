@@ -2777,28 +2777,6 @@
 };
 
 /*
- * Downstream bins above 834 MHz use RPMH TURBO (0x180) at 903 MHz and
- * TURBO_L1 (0x1a0) at 1 GHz. This tree's Adreno 750 catalog entry has no
- * speedbin filter, so every part sees these OPPs. A 720 MHz bin will
- * request a level its fuse does not advertise.
- */
-&gpu_opp_table {
-	opp-903000000 {
-		opp-hz = /bits/ 64 <903000000>;
-		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
-		opp-peak-kBps = <16499744>;
-		qcom,opp-acd-level = <0x882a5ffd>;
-	};
-
-	opp-1000000000 {
-		opp-hz = /bits/ 64 <1000000000>;
-		opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
-		opp-peak-kBps = <16499744>;
-		qcom,opp-acd-level = <0x882a5ffd>;
-	};
-};
-
-/*
  * Capacitive Goodix on the power button. The secure app goodixfp64 owns the SPI
  * bus; this node is only the supply, reset and finger interrupt.
  */
