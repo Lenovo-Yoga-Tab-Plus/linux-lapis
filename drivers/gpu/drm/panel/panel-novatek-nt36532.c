@@ -65,6 +65,7 @@ struct nt36532 {
 	struct regulator_bulk_data *supplies;
 	struct mutex lock;
 	bool prepared;
+	bool enabled;
 	/* Mode last programmed into the DDIC. -1 until the first init. */
 	int programmed_index;
 	/* Mode chosen by a non-test atomic check. Fallback for cold init. */
@@ -228,10 +229,7 @@ static int nt36532_apply_cabc(struct nt36532 *ctx)
 	 * 0 off, 1 UI, 2 still, 3 moving. The page stays 0x10.
 	 * Live video takes these in HS. LP over a scanning link stalls.
 	 */
-	if (ctx->prepared && ctx->connector && ctx->connector->state &&
-	    ctx->connector->state->crtc &&
-	    ctx->connector->state->crtc->state &&
-	    ctx->connector->state->crtc->state->active)
+	if (ctx->enabled)
 		dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
@@ -407,11 +405,19 @@ static int nt36532_enable(struct drm_panel *panel)
 	struct nt36532 *ctx = to_nt36532(panel);
 
 	nt36532_trace_ctx(ctx, "enable");
-	if (!ctx->backlight)
+	if (!ctx->backlight) {
+		mutex_lock(&ctx->lock);
+		ctx->enabled = true;
+		mutex_unlock(&ctx->lock);
 		return 0;
+	}
 	if (!ctx->connector || !ctx->connector->state ||
 	    !ctx->connector->state->crtc)
 		return -ENODEV;
+
+	mutex_lock(&ctx->lock);
+	ctx->enabled = true;
+	mutex_unlock(&ctx->lock);
 
 	ctx->backlight_crtc = ctx->connector->state->crtc;
 	WRITE_ONCE(ctx->backlight_pending, true);
@@ -470,6 +476,7 @@ static int nt36532_disable(struct drm_panel *panel)
 		dev_err(&ctx->dsi[0]->dev, "Failed to disable backlight: %d\n", ret);
 
 	mutex_lock(&ctx->lock);
+	ctx->enabled = false;
 	nt36532_clear_staged(ctx);
 	if (ctx->prepared)
 		ret = nt36532_off(ctx);
@@ -492,6 +499,7 @@ static int nt36532_unprepare(struct drm_panel *panel)
 	 */
 	mutex_lock(&ctx->lock);
 	ctx->prepared = false;
+	ctx->enabled = false;
 	ctx->force_reset = false;
 	WRITE_ONCE(ctx->pen_present, false);
 	mutex_unlock(&ctx->lock);
@@ -865,8 +873,9 @@ static int nt36532_write_refresh(struct nt36532 *ctx, int old_index,
 		    ctx->panel_info->modes[old_index].refresh_b2 == mode->refresh_b2;
 
 	/*
-	 * Same-page 0xb3 waits 64 ms outside ctx->lock so cabc_mode_store
-	 * is not stuck for the gap. The DSI writes themselves hold the lock.
+	 * Hold ctx->lock across the entire command-page unlock, 0xb2 write,
+	 * 64 ms same-page VFP gap, 0xb3 write, and relock so cabc_mode_store()
+	 * cannot interleave and relock the command page before 0xb3 is sent.
 	 */
 	mutex_lock(&ctx->lock);
 	/*
@@ -885,14 +894,8 @@ static int nt36532_write_refresh(struct nt36532 *ctx, int old_index,
 	}
 
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb2, mode->refresh_b2);
-	if (same_page) {
-		dsi->mode_flags = saved_flags;
-		mutex_unlock(&ctx->lock);
-		if (!dsi_ctx.accum_err)
-			msleep(64);
-		mutex_lock(&ctx->lock);
-		saved_flags = dsi->mode_flags;
-	}
+	if (same_page && !dsi_ctx.accum_err)
+		msleep(64);
 
 	/*
 	 * VFP switches stay on one page and the panel wants the gap before
