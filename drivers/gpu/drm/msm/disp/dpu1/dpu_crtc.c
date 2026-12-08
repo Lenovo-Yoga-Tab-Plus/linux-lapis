@@ -827,14 +827,14 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
 }
 
-static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
+static void _dpu_crtc_get_gc_lut(const struct drm_property_blob *gamma_lut,
 		struct dpu_hw_gc_lut *gc_lut)
 {
 	struct drm_color_lut *lut;
 	int i;
 	u32 val_even, val_odd;
 
-	lut = (struct drm_color_lut *)state->gamma_lut->data;
+	lut = (struct drm_color_lut *)gamma_lut->data;
 
 	if (!lut)
 		return;
@@ -881,23 +881,33 @@ static const struct dpu_hw_pcc_cfg dpu_hdr_pcc_bt2020_to_p3 = {
 	},
 };
 
+static struct drm_property_blob *
+dpu_crtc_get_hdr_gamma(struct drm_crtc *crtc, struct drm_crtc_state *state);
+
 static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 {
 	struct drm_crtc_state *state = crtc->state;
-	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
 	struct dpu_hw_pcc_cfg cfg;
 	struct dpu_hw_gc_lut *gc_lut;
 	struct dpu_hw_ctl *ctl;
 	struct dpu_hw_dspp *dspp;
-	bool hdr_pq = dpu_crtc->hdr_gamma &&
-		      state->gamma_lut == dpu_crtc->hdr_gamma;
+	bool hdr_pq = cstate->hdr_pq;
+	const struct drm_property_blob *gamma_lut = state->gamma_lut;
 	int i;
 
 
 	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state))
 		return;
+
+	if (hdr_pq) {
+		struct drm_property_blob *hdr_lut =
+			dpu_crtc_get_hdr_gamma(crtc, state);
+
+		if (hdr_lut)
+			gamma_lut = hdr_lut;
+	}
 
 	for (i = 0; i < cstate->num_mixers; i++) {
 		ctl = mixer[i].lm_ctl;
@@ -923,13 +933,13 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 		}
 
 		if (dspp->ops.setup_gc) {
-			if (!state->gamma_lut) {
+			if (!gamma_lut) {
 				dspp->ops.setup_gc(dspp, NULL);
 			} else {
 				gc_lut = kzalloc_obj(*gc_lut);
 				if (!gc_lut)
 					continue;
-				_dpu_crtc_get_gc_lut(state, gc_lut);
+				_dpu_crtc_get_gc_lut(gamma_lut, gc_lut);
 				dspp->ops.setup_gc(dspp, gc_lut);
 				kfree(gc_lut);
 			}
@@ -1466,7 +1476,8 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm || crtc_state->gamma_lut)
+	if (crtc_state->ctm || crtc_state->gamma_lut ||
+	    to_dpu_crtc_state(crtc_state)->hdr_pq)
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -1663,71 +1674,48 @@ static bool dpu_crtc_gamma_same(const struct drm_property_blob *a,
  * with any userspace ramp. Turning HDR off restores the ramp userspace set and
  * disables the HDR PCC matrix.
  */
-static void dpu_crtc_program_hdr_gamma(struct drm_crtc *crtc,
-				       struct drm_crtc_state *crtc_state)
+static struct drm_property_blob *
+dpu_crtc_get_hdr_gamma(struct drm_crtc *crtc, struct drm_crtc_state *crtc_state)
 {
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct drm_property_blob *user = crtc_state->gamma_lut;
 	struct drm_property_blob *blob;
 	const struct drm_color_lut *entries;
 	unsigned int n;
-	bool pq;
-
-	if (user == dpu_crtc->hdr_gamma)
-		user = dpu_crtc->user_gamma;
-
-	pq = dpu_crtc_output_is_pq(crtc, crtc_state);
-	if (!pq) {
-		if (dpu_crtc->hdr_gamma &&
-		    crtc_state->gamma_lut == dpu_crtc->hdr_gamma &&
-		    drm_property_replace_blob(&crtc_state->gamma_lut,
-					      dpu_crtc->user_gamma))
-			crtc_state->color_mgmt_changed = true;
-		return;
-	}
 
 	if (dpu_crtc->hdr_gamma &&
-	    dpu_crtc_gamma_same(user, dpu_crtc->user_gamma)) {
-		if (drm_property_replace_blob(&crtc_state->gamma_lut,
-					      dpu_crtc->hdr_gamma))
-			crtc_state->color_mgmt_changed = true;
-		return;
-	}
-
-	/*
-	 * atomic_check runs for TEST_ONLY commits. A new blob is installed
-	 * on the real commit; the test must not publish it on the CRTC.
-	 */
-	if (crtc_state->state && crtc_state->state->test_only)
-		return;
+	    dpu_crtc_gamma_same(user, dpu_crtc->user_gamma))
+		return dpu_crtc->hdr_gamma;
 
 	entries = user ? user->data : NULL;
 	n = user ? user->length / sizeof(*entries) : 0;
 	blob = dpu_crtc_compose_hdr_gamma(crtc->dev, entries, n);
 	if (IS_ERR_OR_NULL(blob))
-		return;
+		return NULL;
 
 	if (!dpu_crtc->hdr_gamma) {
 		dpu_crtc->hdr_gamma = blob;
 		if (drmm_add_action_or_reset(crtc->dev, dpu_crtc_hdr_gamma_release,
 					     dpu_crtc))
-			return;
+			return NULL;
 	} else {
 		drm_property_blob_put(dpu_crtc->hdr_gamma);
 		dpu_crtc->hdr_gamma = blob;
 	}
 
 	drm_property_replace_blob(&dpu_crtc->user_gamma, user);
-	if (drm_property_replace_blob(&crtc_state->gamma_lut, dpu_crtc->hdr_gamma))
-		crtc_state->color_mgmt_changed = true;
+	return dpu_crtc->hdr_gamma;
 }
 
 static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
+	struct drm_crtc_state *old_crtc_state = drm_atomic_get_old_crtc_state(state,
+									      crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
 									  crtc);
 	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+	struct dpu_crtc_state *old_cstate = to_dpu_crtc_state(old_crtc_state);
 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc_state);
 
 	const struct drm_plane_state *pstate;
@@ -1737,7 +1725,9 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
 
-	dpu_crtc_program_hdr_gamma(crtc, crtc_state);
+	cstate->hdr_pq = dpu_crtc_output_is_pq(crtc, crtc_state);
+	if (cstate->hdr_pq != old_cstate->hdr_pq)
+		crtc_state->color_mgmt_changed = true;
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
