@@ -3,6 +3,8 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/math64.h>
+#include <linux/moduleparam.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <media/v4l2-mem2mem.h>
@@ -12,6 +14,21 @@
 #include "iris_power.h"
 #include "iris_resources.h"
 #include "iris_vpu_common.h"
+
+static unsigned int dec_headroom_pct = 150;
+module_param(dec_headroom_pct, uint, 0644);
+MODULE_PARM_DESC(dec_headroom_pct,
+		 "Decoder clock headroom percentage when the measured frame rate is above 30 (100 disables; default 150)");
+
+static unsigned int dec_highres_floor_mhz = 300;
+module_param(dec_highres_floor_mhz, uint, 0644);
+MODULE_PARM_DESC(dec_highres_floor_mhz,
+		 "Minimum decoder VPU clock in MHz above dec_highres_min_mbpf (0 disables; default 300)");
+
+static unsigned int dec_highres_min_mbpf = 8160;
+module_param(dec_highres_min_mbpf, uint, 0644);
+MODULE_PARM_DESC(dec_highres_min_mbpf,
+		 "Macroblocks-per-frame threshold for the decoder clock floor (default 8160, above 1080p)");
 
 static u32 iris_calc_bw(struct iris_inst *inst, struct icc_vote_data *data)
 {
@@ -68,7 +85,14 @@ static int iris_vote_interconnects(struct iris_inst *inst)
 
 	vote_data->width = inp_f->fmt.pix_mp.width;
 	vote_data->height = inp_f->fmt.pix_mp.height;
-	vote_data->fps = DEFAULT_FPS;
+	/*
+	 * frame_rate starts at MAXIMUM_FPS until a second of buffers has been
+	 * measured. Vote that sentinel as 30fps so the first second does not
+	 * request a 480fps DDR bandwidth.
+	 */
+	vote_data->fps = inst->frame_rate > DEFAULT_FPS &&
+			 inst->frame_rate < MAXIMUM_FPS ?
+			 inst->frame_rate : DEFAULT_FPS;
 
 	inst->power.icc_bw = iris_calc_bw(inst, vote_data);
 
@@ -115,6 +139,29 @@ static int iris_scale_clocks(struct iris_inst *inst)
 		return 0;
 
 	inst->power.min_freq = vpu_ops->calc_freq(inst, inst->max_input_data_size);
+
+	/*
+	 * Decoder headroom sits on top of calc_freq(). The unmeasured sentinel
+	 * is MAXIMUM_FPS, and calc_freq() already scales with that, so the
+	 * percentage is applied only after a real measurement below the cap.
+	 * The high-resolution floor still applies immediately: a 4K stream
+	 * that has not yet reported a rate otherwise stays on the low OPP.
+	 */
+	if (inst->domain == DECODER) {
+		u32 mbpf = DIV_ROUND_UP(inst->fmt_src->fmt.pix_mp.height, 16) *
+			   DIV_ROUND_UP(inst->fmt_src->fmt.pix_mp.width, 16);
+		unsigned int headroom = READ_ONCE(dec_headroom_pct);
+		unsigned int floor_mhz = READ_ONCE(dec_highres_floor_mhz);
+		unsigned int min_mbpf = READ_ONCE(dec_highres_min_mbpf);
+
+		if (inst->frame_rate > DEFAULT_FPS &&
+		    inst->frame_rate < MAXIMUM_FPS &&
+		    headroom > 100)
+			inst->power.min_freq = div_u64(inst->power.min_freq * headroom, 100);
+		if (floor_mhz && mbpf > min_mbpf)
+			inst->power.min_freq = max_t(u64, inst->power.min_freq,
+						     (u64)floor_mhz * 1000000ULL);
+	}
 
 	return iris_set_clocks(inst);
 }
