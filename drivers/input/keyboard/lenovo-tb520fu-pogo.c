@@ -118,6 +118,7 @@ struct tbkb {
 	struct gpio_desc *tx_en_gpio;
 	struct gpio_desc *plug_gpio;
 	struct gpio_desc *wake_gpio;
+	struct gpio_desc *lid_gpio;
 	int plug_irq;
 	int wake_irq;
 
@@ -212,9 +213,15 @@ static int tbkb_set_param(struct tbkb *kb, u8 param, u8 value)
 static void tbkb_led_work(struct work_struct *work)
 {
 	struct tbkb *kb = container_of(work, struct tbkb, led_work);
+	bool connected, capslock;
 
-	if (kb->connected)
-		tbkb_set_param(kb, TBKB_PARAM_CAPSLOCK_LED, kb->capslock);
+	mutex_lock(&kb->lock);
+	connected = kb->connected;
+	capslock = READ_ONCE(kb->capslock);
+	mutex_unlock(&kb->lock);
+
+	if (connected)
+		tbkb_set_param(kb, TBKB_PARAM_CAPSLOCK_LED, capslock);
 }
 
 static int tbkb_input_event(struct input_dev *input, unsigned int type,
@@ -225,8 +232,11 @@ static int tbkb_input_event(struct input_dev *input, unsigned int type,
 	if (type != EV_LED || code != LED_CAPSL)
 		return -EINVAL;
 
-	kb->capslock = !!value;
-	schedule_work(&kb->led_work);
+	WRITE_ONCE(kb->capslock, !!value);
+	scoped_guard(spinlock_irqsave, &kb->sched_lock) {
+		if (!kb->stopped)
+			schedule_work(&kb->led_work);
+	}
 	return 0;
 }
 
@@ -304,7 +314,7 @@ static void tbkb_disconnect_locked(struct tbkb *kb)
 	if (!kb->connected)
 		return;
 
-	kb->connected = false;
+	WRITE_ONCE(kb->connected, false);
 	input_unregister_device(kb->touchpad);
 	input_unregister_device(kb->keyboard);
 	kb->touchpad = NULL;
@@ -317,6 +327,7 @@ static void tbkb_disconnect_locked(struct tbkb *kb)
 static void tbkb_connect_work(struct work_struct *work)
 {
 	struct tbkb *kb = container_of(work, struct tbkb, connect_work);
+	bool connected, capslock;
 	int ret;
 
 	mutex_lock(&kb->lock);
@@ -325,15 +336,17 @@ static void tbkb_connect_work(struct work_struct *work)
 		if (ret) {
 			dev_err(kb->dev, "failed to register input devices: %d\n", ret);
 		} else {
-			kb->connected = true;
+			WRITE_ONCE(kb->connected, true);
 			dev_info(kb->dev, "keyboard connected\n");
 		}
 	}
+	connected = kb->connected;
+	capslock = READ_ONCE(kb->capslock);
 	mutex_unlock(&kb->lock);
 
-	if (kb->connected) {
+	if (connected) {
 		tbkb_set_param(kb, TBKB_PARAM_SOFT_POWER, 0);
-		tbkb_set_param(kb, TBKB_PARAM_CAPSLOCK_LED, kb->capslock);
+		tbkb_set_param(kb, TBKB_PARAM_CAPSLOCK_LED, capslock);
 	}
 }
 
@@ -439,6 +452,22 @@ static void tbkb_report_touch(struct tbkb *kb, const u8 *rep, size_t len)
 	input_sync(input);
 }
 
+static bool tbkb_lid_closed(struct tbkb *kb)
+{
+	return kb->lid_gpio && gpiod_get_value_cansleep(kb->lid_gpio) > 0;
+}
+
+static void tbkb_release_held_locked(struct tbkb *kb)
+{
+	static const u8 empty_keys[8] = { };
+	static const u8 empty_media[5] = { };
+
+	if (memchr_inv(kb->keys_old, 0, sizeof(kb->keys_old)))
+		tbkb_report_keys(kb, empty_keys, sizeof(empty_keys));
+	if (kb->media_old[0] || kb->media_old[1])
+		tbkb_report_media(kb, empty_media, sizeof(empty_media));
+}
+
 static void tbkb_handle_packet(struct tbkb *kb, const u8 *pkt, size_t len)
 {
 	if (!len)
@@ -447,13 +476,18 @@ static void tbkb_handle_packet(struct tbkb *kb, const u8 *pkt, size_t len)
 	/* The cover stops syncing while idle, so only the plug sensor disconnects it. */
 	if (pkt[0] == TBKB_EVT_SYNC) {
 		guard(spinlock_irqsave)(&kb->sched_lock);
-		if (!kb->stopped && !kb->connected)
+		if (!kb->stopped && !READ_ONCE(kb->connected))
 			schedule_work(&kb->connect_work);
 		return;
 	}
 
 	mutex_lock(&kb->lock);
 	if (kb->connected) {
+		if (tbkb_lid_closed(kb)) {
+			tbkb_release_held_locked(kb);
+			mutex_unlock(&kb->lock);
+			return;
+		}
 		switch (pkt[0]) {
 		case TBKB_EVT_KEYPRESS:
 			tbkb_report_keys(kb, pkt + 1, len - 1);
@@ -485,7 +519,12 @@ static int tbkb_decode(struct tbkb *kb, u8 *out)
 
 	/* The checksum byte may itself be escaped. */
 	if (enc_len >= 2 && p[enc_len - 2] == TBKB_ESC) {
-		crc = p[enc_len - 1] == TBKB_FLAG_ESC ? TBKB_FLAG : TBKB_ESC;
+		if (p[enc_len - 1] == TBKB_FLAG_ESC)
+			crc = TBKB_FLAG;
+		else if (p[enc_len - 1] == TBKB_ESC_ESC)
+			crc = TBKB_ESC;
+		else
+			return -EINVAL;
 		body_end = enc_len - 2;
 	} else {
 		crc = p[enc_len - 1];
@@ -635,12 +674,17 @@ static void tbkb_cleanup(void *data)
 static int tbkb_suspend(struct device *dev)
 {
 	struct tbkb *kb = dev_get_drvdata(dev);
+	bool connected;
 
 	/*
 	 * Ask the cover MCU to keep the wake line armed, then enable the
 	 * dedicated wake IRQ (held disabled while running).
 	 */
-	if (kb->connected)
+	mutex_lock(&kb->lock);
+	connected = kb->connected;
+	mutex_unlock(&kb->lock);
+
+	if (connected)
 		tbkb_set_param(kb, TBKB_PARAM_SOFT_POWER, 1);
 	if (kb->wake_irq > 0)
 		enable_irq(kb->wake_irq);
@@ -650,10 +694,16 @@ static int tbkb_suspend(struct device *dev)
 static int tbkb_resume(struct device *dev)
 {
 	struct tbkb *kb = dev_get_drvdata(dev);
+	bool connected;
 
 	if (kb->wake_irq > 0)
 		disable_irq(kb->wake_irq);
-	if (kb->connected)
+
+	mutex_lock(&kb->lock);
+	connected = kb->connected;
+	mutex_unlock(&kb->lock);
+
+	if (connected)
 		tbkb_set_param(kb, TBKB_PARAM_SOFT_POWER, 0);
 	return 0;
 }
@@ -695,6 +745,17 @@ static int tbkb_probe(struct serdev_device *serdev)
 	kb->wake_gpio = devm_gpiod_get_optional(dev, "wake", GPIOD_IN);
 	if (IS_ERR(kb->wake_gpio))
 		return dev_err_probe(dev, PTR_ERR(kb->wake_gpio), "wake gpio\n");
+
+	kb->lid_gpio = devm_gpiod_get_optional(dev, "lid", GPIOD_IN);
+	if (IS_ERR(kb->lid_gpio)) {
+		if (PTR_ERR(kb->lid_gpio) == -EBUSY) {
+			dev_dbg(dev, "lid gpio owned by another driver; lid inhibit skipped\n");
+			kb->lid_gpio = NULL;
+		} else {
+			return dev_err_probe(dev, PTR_ERR(kb->lid_gpio),
+					     "lid gpio\n");
+		}
+	}
 
 	serdev_device_set_client_ops(serdev, &tbkb_serdev_ops);
 	ret = devm_serdev_device_open(dev, serdev);
