@@ -2860,7 +2860,7 @@ static int qcom_scm_qseecom_tee_init(struct qcom_scm *scm)
  */
 static bool qseecom_drop_uefi_rpmb_listener;
 module_param_named(drop_uefi_rpmb_listener, qseecom_drop_uefi_rpmb_listener,
-		   bool, 0644);
+		   bool, 0444);
 MODULE_PARM_DESC(drop_uefi_rpmb_listener,
 		 "Drop UEFI RPMB listener 0x2000 (breaks efivarfs without qtee_supplicant)");
 
@@ -2990,9 +2990,8 @@ static int qcom_scm_qtee_finish(struct qcom_scm_res *raw)
 		};
 		int ret;
 
-		mutex_lock(&qcom_scm_qseecom_call_lock);
+		lockdep_assert_held(&qcom_scm_qseecom_call_lock);
 		ret = qcom_scm_qseecom_service_listeners(&res, true);
-		mutex_unlock(&qcom_scm_qseecom_call_lock);
 		raw->result[0] = res.result;
 		raw->result[1] = res.resp_type;
 		raw->result[2] = res.data;
@@ -3035,9 +3034,15 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
 	struct qcom_scm_res res;
 	int ret;
 
+#ifdef CONFIG_QCOM_QSEECOM
+	mutex_lock(&qcom_scm_qseecom_call_lock);
+#endif
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
 	if (!ret)
 		ret = qcom_scm_qtee_finish(&res);
+#ifdef CONFIG_QCOM_QSEECOM
+	mutex_unlock(&qcom_scm_qseecom_call_lock);
+#endif
 	if (ret)
 		return ret;
 
@@ -3076,9 +3081,15 @@ int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
 	struct qcom_scm_res res;
 	int ret;
 
+#ifdef CONFIG_QCOM_QSEECOM
+	mutex_lock(&qcom_scm_qseecom_call_lock);
+#endif
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
 	if (!ret)
 		ret = qcom_scm_qtee_finish(&res);
+#ifdef CONFIG_QCOM_QSEECOM
+	mutex_unlock(&qcom_scm_qseecom_call_lock);
+#endif
 	if (ret)
 		return ret;
 
