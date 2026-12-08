@@ -59,7 +59,7 @@
 		skin-msm-therm {
 			polling-delay-passive = <250>;
 			polling-delay = <1000>;
-			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_THM_100K_PU(0)>;
 
 			trips {
 				skin_alert: trip0 {
@@ -251,6 +251,163 @@
 					temperature = <125000>;
 					hysteresis = <1000>;
 					type = "passive";
+				};
+			};
+		};
+
+		/*
+		 * Little cores have a single sensor. cpu2-7 use the top
+		 * sensor. 95C passive matches the in-tree GPU zones;
+		 * downstream emergency trips sit next to the 110C critical.
+		 */
+		cpu0-thermal {
+			polling-delay-passive = <10>;
+
+			trips {
+				cpu0_passive: cpu0-passive {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu0_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu1-thermal {
+			polling-delay-passive = <10>;
+
+			trips {
+				cpu1_passive: cpu1-passive {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu1_passive>;
+					cooling-device = <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu2-top-thermal {
+			polling-delay-passive = <10>;
+
+			trips {
+				cpu2_passive: cpu2-passive {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu2_passive>;
+					cooling-device = <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu3-top-thermal {
+			polling-delay-passive = <10>;
+
+			trips {
+				cpu3_passive: cpu3-passive {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu3_passive>;
+					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu4-top-thermal {
+			polling-delay-passive = <10>;
+
+			trips {
+				cpu4_passive: cpu4-passive {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu4_passive>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu5-top-thermal {
+			polling-delay-passive = <10>;
+
+			trips {
+				cpu5_passive: cpu5-passive {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu5_passive>;
+					cooling-device = <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu6-top-thermal {
+			polling-delay-passive = <10>;
+
+			trips {
+				cpu6_passive: cpu6-passive {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu6_passive>;
+					cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu7-top-thermal {
+			polling-delay-passive = <10>;
+
+			trips {
+				cpu7_passive: cpu7-passive {
+					temperature = <95000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu7_passive>;
+					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -566,9 +723,10 @@
 		audio-routing = "IN1_HPHL", "HPHL_OUT",
 				"IN2_HPHR", "HPHR_OUT",
 				"AMIC1", "MIC BIAS1",
+				"AMIC2", "MIC BIAS2",
 				"AMIC3", "MIC BIAS3",
 				"AMIC4", "MIC BIAS4",
-				"AMIC5", "MIC BIAS3",
+				"AMIC5", "MIC BIAS4",
 				"TX SWR_INPUT0", "ADC1_OUTPUT",
 				"TX SWR_INPUT1", "ADC2_OUTPUT",
 				"TX SWR_INPUT2", "ADC3_OUTPUT",
@@ -623,6 +781,22 @@
 				sound-dai = <&q6apm>;
 			};
 		};
+
+		dp-dai-link {
+			link-name = "DisplayPort Playback";
+
+			codec {
+				sound-dai = <&mdss_dp0>;
+			};
+
+			cpu {
+				sound-dai = <&q6apmbedai DISPLAY_PORT_RX_0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
 	};
 
 	wcd939x: audio-codec {
@@ -632,7 +806,7 @@
 		pinctrl-names = "default";
 
 		qcom,micbias1-microvolt = <1800000>;
-		qcom,micbias2-microvolt = <1800000>;
+		qcom,micbias2-microvolt = <2700000>;
 		qcom,micbias3-microvolt = <1800000>;
 		qcom,micbias4-microvolt = <1800000>;
 		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000
@@ -1521,10 +1695,6 @@
 	status = "okay";
 };
 
-&mdss_dp0_out {
-	data-lanes = <0 1>;
-};
-
 &pcie0 {
 	iommu-map = <0 &apps_smmu 0x1400 0x1>,
 		    <0x100 &apps_smmu 0x1401 0x1>;
@@ -1837,6 +2007,31 @@
 	io-channel-names = "thermal";
 };
 
+&pm8550vs_c_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(2)>;
+	io-channel-names = "thermal";
+};
+
+&pm8550vs_d_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(3)>;
+	io-channel-names = "thermal";
+};
+
+&pm8550vs_e_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(4)>;
+	io-channel-names = "thermal";
+};
+
+&pm8550vs_g_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(6)>;
+	io-channel-names = "thermal";
+};
+
+&pm8550ve_temp_alarm {
+	io-channels = <&pmk8550_vadc ADC5_GEN3_DIE_TEMP(PMK8550VE_SID)>;
+	io-channel-names = "thermal";
+};
+
 &pmk8550_vadc {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pm8550_fast_chg_default>;
@@ -1847,8 +2042,8 @@
 		qcom,pre-scaling = <1 1>;
 	};
 
-	channel@144 {
-		reg = <ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
+	channel@44 {
+		reg = <ADC5_GEN3_AMUX1_THM_100K_PU(0)>;
 		label = "skin-msm-therm";
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
@@ -1877,6 +2072,37 @@
 	channel@703 {
 		reg = <ADC5_GEN3_DIE_TEMP(7)>;
 		label = "pm8550b_die_temp";
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@203 {
+		reg = <ADC5_GEN3_DIE_TEMP(2)>;
+		label = "pm8550vs_c_die_temp";
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@303 {
+		reg = <ADC5_GEN3_DIE_TEMP(3)>;
+		label = "pm8550vs_d_die_temp";
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@403 {
+		reg = <ADC5_GEN3_DIE_TEMP(4)>;
+		label = "pm8550vs_e_die_temp";
+		qcom,pre-scaling = <1 1>;
+	};
+
+	channel@603 {
+		reg = <ADC5_GEN3_DIE_TEMP(6)>;
+		label = "pm8550vs_g_die_temp";
+		qcom,pre-scaling = <1 1>;
+	};
+
+	/* PMK8550VE_SID is 8 on this board, so the die channel is 0x803. */
+	channel@803 {
+		reg = <ADC5_GEN3_DIE_TEMP(PMK8550VE_SID)>;
+		label = "pm8550ve_die_temp";
 		qcom,pre-scaling = <1 1>;
 	};
 
@@ -2548,6 +2774,28 @@
 
 &xo_board {
 	clock-frequency = <76800000>;
+};
+
+/*
+ * Downstream bins above 834 MHz use RPMH TURBO (0x180) at 903 MHz and
+ * TURBO_L1 (0x1a0) at 1 GHz. This tree's Adreno 750 catalog entry has no
+ * speedbin filter, so every part sees these OPPs. A 720 MHz bin will
+ * request a level its fuse does not advertise.
+ */
+&gpu_opp_table {
+	opp-903000000 {
+		opp-hz = /bits/ 64 <903000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+		opp-peak-kBps = <16499744>;
+		qcom,opp-acd-level = <0x882a5ffd>;
+	};
+
+	opp-1000000000 {
+		opp-hz = /bits/ 64 <1000000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO_L1>;
+		opp-peak-kBps = <16499744>;
+		qcom,opp-acd-level = <0x882a5ffd>;
+	};
 };
 
 /*
