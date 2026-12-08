@@ -69,6 +69,16 @@
 					 SNDRV_PCM_FMTBIT_S24_LE | \
 					 SNDRV_PCM_FMTBIT_S32_LE)
 
+/*
+ * Optional hardware attenuation floor (register units, ~0.094 dB/step).
+ * Default 0 preserves the calibrated per-speaker ACF init_volume; setting a
+ * non-zero value enforces an extra hardware ceiling against over-driving.
+ */
+static unsigned int min_atten_reg;
+module_param(min_atten_reg, uint, 0644);
+MODULE_PARM_DESC(min_atten_reg,
+		 "Minimum hardware attenuation register value (0..1023, default 0)");
+
 enum {
 	AW88461_PW_OFF = 0,
 	AW88461_PW_ON,
@@ -103,28 +113,39 @@ static const struct regmap_config aw88461_regmap_config = {
 	.val_format_endian = REGMAP_ENDIAN_BIG,
 };
 
-static void aw88461_update(struct aw88461 *aw, unsigned int mask, bool set)
+static int aw88461_update(struct aw88461 *aw, unsigned int mask, bool set)
 {
-	regmap_update_bits(aw->regmap, AW88461_SYSCTRL_REG, mask, set ? mask : 0);
+	return regmap_update_bits(aw->regmap, AW88461_SYSCTRL_REG, mask,
+				  set ? mask : 0);
 }
 
-static void aw88461_set_volume(struct aw88461 *aw, unsigned int atten)
+static int aw88461_set_volume(struct aw88461 *aw, unsigned int atten)
 {
 	struct aw_volume_desc *vol = &aw->aw_pa->volume_desc;
+	unsigned int floor = min(READ_ONCE(min_atten_reg),
+				 (unsigned int)AW88461_MUTE_VOL);
 
-	atten = min(atten + vol->init_volume, (unsigned int)AW88461_MUTE_VOL);
-	regmap_update_bits(aw->regmap, AW88461_SYSCTRL2_REG, AW88461_VOL_MASK, atten);
+	atten = clamp(atten + vol->init_volume, floor,
+		      (unsigned int)AW88461_MUTE_VOL);
+	return regmap_update_bits(aw->regmap, AW88461_SYSCTRL2_REG,
+				  AW88461_VOL_MASK, atten);
 }
 
-static void aw88461_mute(struct aw88461 *aw, bool mute)
+static int aw88461_mute(struct aw88461 *aw, bool mute)
 {
+	int ret;
+
 	if (mute) {
-		aw88461_set_volume(aw, AW88461_MUTE_VOL);
-		aw88461_update(aw, AW88461_HMUTE, true);
-	} else {
-		aw88461_update(aw, AW88461_HMUTE, false);
-		aw88461_set_volume(aw, aw->aw_pa->volume_desc.ctl_volume);
+		ret = aw88461_set_volume(aw, AW88461_MUTE_VOL);
+		if (ret)
+			return ret;
+		return aw88461_update(aw, AW88461_HMUTE, true);
 	}
+
+	ret = aw88461_update(aw, AW88461_HMUTE, false);
+	if (ret)
+		return ret;
+	return aw88461_set_volume(aw, aw->aw_pa->volume_desc.ctl_volume);
 }
 
 static void aw88461_clear_int_status(struct aw88461 *aw)
@@ -215,9 +236,7 @@ static int aw88461_prof_reg_update(struct aw88461 *aw)
 		aw_dev->volume_desc.ctl_volume = 0;
 	aw_dev->prof_cur = aw_dev->prof_index;
 
-	aw88461_set_volume(aw, AW88461_MUTE_VOL);
-
-	return 0;
+	return aw88461_set_volume(aw, AW88461_MUTE_VOL);
 }
 
 static int aw88461_reg_update(struct aw88461 *aw)
@@ -277,7 +296,9 @@ static int aw88461_dev_start(struct aw88461 *aw)
 	if (aw_dev->status == AW88461_PW_ON)
 		return 0;
 
-	aw88461_update(aw, AW88461_PWDN, false);
+	ret = aw88461_update(aw, AW88461_PWDN, false);
+	if (ret)
+		goto pwd;
 	usleep_range(2000, 2010);
 
 	ret = aw88461_wait_sysst(aw, AW88461_IIS_CHECK);
@@ -286,7 +307,9 @@ static int aw88461_dev_start(struct aw88461 *aw)
 		goto pwd;
 	}
 
-	aw88461_update(aw, AW88461_AMPPD, false);
+	ret = aw88461_update(aw, AW88461_AMPPD, false);
+	if (ret)
+		goto amppd;
 	usleep_range(1000, 1050);
 
 	/* With the noise gate on, the class-D stage may legitimately idle. */
@@ -301,14 +324,25 @@ static int aw88461_dev_start(struct aw88461 *aw)
 		goto amppd;
 	}
 
-	if (aw->txen_st)
-		aw88461_update(aw, AW88461_I2STXEN, true);
-	if (aw->amppd_st)
-		aw88461_update(aw, AW88461_AMPPD, true);
+	if (aw->txen_st) {
+		ret = aw88461_update(aw, AW88461_I2STXEN, true);
+		if (ret)
+			goto amppd;
+	}
+	if (aw->amppd_st) {
+		ret = aw88461_update(aw, AW88461_AMPPD, true);
+		if (ret)
+			goto amppd;
+	}
 
-	aw88461_update(aw, AW88461_ULS_HMUTE, false);
-	if (!aw->mute_st)
-		aw88461_mute(aw, false);
+	ret = aw88461_update(aw, AW88461_ULS_HMUTE, false);
+	if (ret)
+		goto amppd;
+	if (!aw->mute_st) {
+		ret = aw88461_mute(aw, false);
+		if (ret)
+			goto amppd;
+	}
 
 	aw88461_clear_int_status(aw);
 	aw_dev->status = AW88461_PW_ON;
@@ -515,6 +549,7 @@ static int aw88461_profile_get(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
 	struct aw88461 *aw = snd_soc_component_get_drvdata(codec);
 
+	guard(mutex)(&aw->lock);
 	ucontrol->value.enumerated.item[0] = aw->aw_pa->prof_index;
 
 	return 0;
@@ -549,6 +584,7 @@ static int aw88461_volume_get(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
 	struct aw88461 *aw = snd_soc_component_get_drvdata(codec);
 
+	guard(mutex)(&aw->lock);
 	ucontrol->value.integer.value[0] =
 		AW88461_MUTE_VOL - aw->aw_pa->volume_desc.ctl_volume;
 
@@ -562,18 +598,23 @@ static int aw88461_volume_set(struct snd_kcontrol *kcontrol,
 	struct aw88461 *aw = snd_soc_component_get_drvdata(codec);
 	struct aw_volume_desc *vol = &aw->aw_pa->volume_desc;
 	long value = ucontrol->value.integer.value[0];
+	int ret;
 
 	if (value < 0 || value > AW88461_MUTE_VOL)
 		return -EINVAL;
 
 	value = AW88461_MUTE_VOL - value;
+
+	guard(mutex)(&aw->lock);
 	if (vol->ctl_volume == value)
 		return 0;
 
-	guard(mutex)(&aw->lock);
+	if (aw->aw_pa->status == AW88461_PW_ON && !aw->mute_st) {
+		ret = aw88461_set_volume(aw, value);
+		if (ret)
+			return ret;
+	}
 	vol->ctl_volume = value;
-	if (aw->aw_pa->status == AW88461_PW_ON && !aw->mute_st)
-		aw88461_set_volume(aw, value);
 
 	return 1;
 }
@@ -630,16 +671,10 @@ static const struct snd_soc_dapm_route aw88461_audio_map[] = {
 	{ "AIF_TX", NULL, "ADC Input" },
 };
 
-static int aw88461_dev_init(struct aw88461 *aw)
+static int aw88461_hw_init(struct aw88461 *aw)
 {
 	struct aw_device *aw_dev = aw->aw_pa;
 	int ret;
-
-	ret = aw88395_dev_cfg_load(aw_dev, aw->aw_cfg);
-	if (ret) {
-		dev_err(aw_dev->dev, "ACF parse failed: %d\n", ret);
-		return ret;
-	}
 
 	ret = regmap_write(aw->regmap, AW88461_ID_REG, AW88461_SOFT_RESET_VALUE);
 	if (ret)
@@ -668,6 +703,15 @@ static int aw88461_request_firmware(struct aw88461 *aw)
 	const char *fw_name;
 	int ret;
 
+	guard(mutex)(&aw->lock);
+
+	/*
+	 * Reuse the parsed ACF image across ADSP SSR / sound-card rebinds so
+	 * repeated codec_probe() calls never leak devm allocations on i2c->dev.
+	 */
+	if (aw->aw_cfg && aw->aw_pa->fw_status == AW88461_FW_OK)
+		return aw88461_hw_init(aw);
+
 	aw->aw_pa->fw_status = AW88461_FW_FAILED;
 
 	if (device_property_read_string(dev, "firmware-name", &fw_name))
@@ -683,16 +727,23 @@ static int aw88461_request_firmware(struct aw88461 *aw)
 
 	cfg->len = cont->size;
 	memcpy(cfg->data, cont->data, cont->size);
-	aw->aw_cfg = cfg;
 
 	ret = aw88395_dev_load_acf_check(aw->aw_pa, cfg);
 	if (ret) {
 		dev_err(dev, "invalid ACF %s\n", fw_name);
+		devm_kfree(dev, cfg);
 		return ret;
 	}
 
-	guard(mutex)(&aw->lock);
-	ret = aw88461_dev_init(aw);
+	ret = aw88395_dev_cfg_load(aw->aw_pa, cfg);
+	if (ret) {
+		dev_err(dev, "ACF parse failed: %d\n", ret);
+		devm_kfree(dev, cfg);
+		return ret;
+	}
+
+	aw->aw_cfg = cfg;
+	ret = aw88461_hw_init(aw);
 	if (ret)
 		return ret;
 
@@ -701,6 +752,16 @@ static int aw88461_request_firmware(struct aw88461 *aw)
 		 aw->aw_pa->prof_info.count, fw_name);
 
 	return 0;
+}
+
+static void aw88461_codec_remove(struct snd_soc_component *component)
+{
+	struct aw88461 *aw = snd_soc_component_get_drvdata(component);
+
+	atomic_set(&aw->stream_on, 0);
+	cancel_work_sync(&aw->stream_work);
+	guard(mutex)(&aw->lock);
+	aw88461_dev_stop(aw);
 }
 
 static int aw88461_codec_probe(struct snd_soc_component *component)
@@ -729,6 +790,7 @@ static int aw88461_codec_probe(struct snd_soc_component *component)
 
 static const struct snd_soc_component_driver aw88461_component = {
 	.probe = aw88461_codec_probe,
+	.remove = aw88461_codec_remove,
 };
 
 static int aw88461_i2c_probe(struct i2c_client *i2c)
