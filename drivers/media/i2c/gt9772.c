@@ -38,10 +38,15 @@
 #define GT9772_MAX_FOCUS_POS		1023
 #define GT9772_DEFAULT_FOCUS_POS	336
 /*
- * The TB520FU module calibration (EEPROM) puts infinity near code 210 and
- * macro near code 480.  Nothing drives autofocus yet, so rest slightly on
- * the near side of infinity where most of the scene is acceptably sharp.
+ * The TB520FU module calibration puts infinity near code 210 and macro near
+ * code 480. Codes outside that span drive the voice coil into the stop.
+ * Contrast-detect autofocus then locks onto noise there and the picture
+ * goes soft, so the control only exposes the optical range, with a little
+ * room on either side. The resting position is just on the near side of
+ * infinity, where most of a scene is already acceptable.
  */
+#define GT9772B_MIN_FOCUS_POS		160
+#define GT9772B_MAX_FOCUS_POS		560
 #define GT9772B_DEFAULT_FOCUS_POS	220
 #define GT9772_PARK_FOCUS_POS		40
 #define GT9772_RAMP_STEP		16
@@ -55,6 +60,8 @@ struct gt9772_variant {
 	unsigned int num_init_regs;
 	unsigned int init_write_delay_us;
 	unsigned int num_supplies;
+	unsigned int min_focus;
+	unsigned int max_focus;
 	unsigned int default_focus;
 };
 
@@ -94,6 +101,8 @@ static const struct gt9772_variant gt9772_variant = {
 	/* Qualcomm's GT9772 table specifies 100 us after each write. */
 	.init_write_delay_us = GT9772_INIT_WRITE_DELAY_US,
 	.num_supplies = 2,
+	.min_focus = 0,
+	.max_focus = GT9772_MAX_FOCUS_POS,
 	.default_focus = GT9772_DEFAULT_FOCUS_POS,
 };
 
@@ -103,6 +112,8 @@ static const struct gt9772_variant gt9772b_variant = {
 	/* The vendor table asks for 1 ms after the first write only. */
 	.init_write_delay_us = 1000,
 	.num_supplies = 1,
+	.min_focus = GT9772B_MIN_FOCUS_POS,
+	.max_focus = GT9772B_MAX_FOCUS_POS,
 	.default_focus = GT9772B_DEFAULT_FOCUS_POS,
 };
 
@@ -313,7 +324,8 @@ static int gt9772_probe(struct i2c_client *client)
 	v4l2_ctrl_handler_init(&gt9772->ctrls, 1);
 	gt9772->focus = v4l2_ctrl_new_std(&gt9772->ctrls, &gt9772_ctrl_ops,
 					  V4L2_CID_FOCUS_ABSOLUTE,
-					  0, GT9772_MAX_FOCUS_POS, 1,
+					  gt9772->variant->min_focus,
+					  gt9772->variant->max_focus, 1,
 					  gt9772->variant->default_focus);
 	if (gt9772->ctrls.error) {
 		ret = gt9772->ctrls.error;
