@@ -2777,6 +2777,21 @@
 };
 
 /*
+ * This part's SMEM feature code is AB and its product code is 0. The
+ * pineapple v2 GPU table has no AB row, so KGSL selects the default bin:
+ * 903 MHz on RPMH TURBO, DDR bus index 9. The 950 MHz and 1 GHz TURBO_L1
+ * levels belong to the Y0/Y1 bin.
+ */
+&gpu_opp_table {
+	opp-903000000 {
+		opp-hz = /bits/ 64 <903000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+		opp-peak-kBps = <16500000>;
+		qcom,opp-acd-level = <0x882a5ffd>;
+	};
+};
+
+/*
  * Capacitive Goodix on the power button. The secure app goodixfp64 owns the SPI
  * bus; this node is only the supply, reset and finger interrupt.
  */
