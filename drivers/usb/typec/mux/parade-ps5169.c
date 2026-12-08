@@ -73,18 +73,24 @@ static const struct ps5169_seq ps5169_usb_seq[] = {
 	{ 0x40, 0xc0, 0 },
 	{ 0x8d, 0x01, 0 },
 	{ 0x90, 0x01, 0 },
+	{ 0xa0, 0x02, 0 },
+	{ 0xa1, 0x00, 0 },
 };
 
 static const struct ps5169_seq ps5169_usb_flip_seq[] = {
 	{ 0x40, 0xd0, 0 },
 	{ 0x8d, 0x01, 0 },
 	{ 0x90, 0x01, 0 },
+	{ 0xa0, 0x02, 0 },
+	{ 0xa1, 0x00, 0 },
 };
 
 static const struct ps5169_seq ps5169_usb_remove_seq[] = {
 	{ 0x40, 0x80, 0 },
 	{ 0x8d, 0x00, 0 },
 	{ 0x90, 0x00, 0 },
+	{ 0xa0, 0x02, 0 },
+	{ 0xa1, 0x00, 0 },
 };
 
 static const struct ps5169_seq ps5169_dp_seq[] = {
@@ -138,14 +144,13 @@ static int ps5169_configure(struct ps5169 *ps)
 {
 	bool flip = ps->orientation == TYPEC_ORIENTATION_REVERSE;
 
-	switch (ps->mode) {
-	case TYPEC_STATE_SAFE:
+	if (ps->mode == TYPEC_STATE_SAFE ||
+	    ps->orientation == TYPEC_ORIENTATION_NONE)
 		return ps5169_apply(ps, ps5169_usb_remove_seq,
 				    ARRAY_SIZE(ps5169_usb_remove_seq));
+
+	switch (ps->mode) {
 	case TYPEC_STATE_USB:
-		if (ps->orientation == TYPEC_ORIENTATION_NONE)
-			return ps5169_apply(ps, ps5169_usb_remove_seq,
-					    ARRAY_SIZE(ps5169_usb_remove_seq));
 		return ps5169_apply(ps,
 				    flip ? ps5169_usb_flip_seq : ps5169_usb_seq,
 				    flip ? ARRAY_SIZE(ps5169_usb_flip_seq)
@@ -229,9 +234,12 @@ static int ps5169_probe(struct i2c_client *client)
 		return PTR_ERR(ps->regmap);
 
 	ret = regmap_read(ps->regmap, PS5169_REG_CHIP_ID1, &id1);
-	ret |= regmap_read(ps->regmap, PS5169_REG_CHIP_ID2, &id2);
-	ret |= regmap_read(ps->regmap, PS5169_REG_REV1, &rev1);
-	ret |= regmap_read(ps->regmap, PS5169_REG_REV2, &rev2);
+	if (!ret)
+		ret = regmap_read(ps->regmap, PS5169_REG_CHIP_ID2, &id2);
+	if (!ret)
+		ret = regmap_read(ps->regmap, PS5169_REG_REV1, &rev1);
+	if (!ret)
+		ret = regmap_read(ps->regmap, PS5169_REG_REV2, &rev2);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read chip id\n");
 
