@@ -15,6 +15,7 @@
 #include <linux/i2c.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 
@@ -104,12 +105,17 @@ static int sc202cs_power_on(struct device *dev)
 	struct sc202cs *sc = to_sc202cs(sd);
 	int ret;
 
+	pinctrl_pm_select_default_state(dev);
+
 	ret = regulator_bulk_enable(3, sc->supplies);
-	if (ret)
+	if (ret) {
+		pinctrl_pm_select_sleep_state(dev);
 		return ret;
+	}
 	ret = clk_prepare_enable(sc->xclk);
 	if (ret) {
 		regulator_bulk_disable(3, sc->supplies);
+		pinctrl_pm_select_sleep_state(dev);
 		return ret;
 	}
 	fsleep(2000);
@@ -126,6 +132,7 @@ static int sc202cs_power_off(struct device *dev)
 	gpiod_set_value_cansleep(sc->reset_gpio, 1);
 	clk_disable_unprepare(sc->xclk);
 	regulator_bulk_disable(3, sc->supplies);
+	pinctrl_pm_select_sleep_state(dev);
 	return 0;
 }
 
@@ -514,7 +521,10 @@ static int sc202cs_probe(struct i2c_client *client)
 
 err_rpm:
 	pm_runtime_disable(dev);
+	if (!pm_runtime_status_suspended(dev))
+		sc202cs_power_off(dev);
 	pm_runtime_set_suspended(dev);
+	goto err_subdev;
 err_power:
 	sc202cs_power_off(dev);
 err_subdev:

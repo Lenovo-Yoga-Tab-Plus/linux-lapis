@@ -17,6 +17,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/units.h>
@@ -250,15 +251,20 @@ static int gc13a0_power_on(struct device *dev)
 	struct gc13a0 *gc13a0 = to_gc13a0(sd);
 	int ret;
 
+	pinctrl_pm_select_default_state(dev);
+
 	ret = regulator_bulk_enable(ARRAY_SIZE(gc13a0_supply_name),
 				    gc13a0->supplies);
-	if (ret)
+	if (ret) {
+		pinctrl_pm_select_sleep_state(dev);
 		return ret;
+	}
 
 	ret = clk_prepare_enable(gc13a0->xclk);
 	if (ret) {
 		regulator_bulk_disable(ARRAY_SIZE(gc13a0_supply_name),
 				       gc13a0->supplies);
+		pinctrl_pm_select_sleep_state(dev);
 		return ret;
 	}
 
@@ -278,6 +284,7 @@ static int gc13a0_power_off(struct device *dev)
 	clk_disable_unprepare(gc13a0->xclk);
 	regulator_bulk_disable(ARRAY_SIZE(gc13a0_supply_name),
 			       gc13a0->supplies);
+	pinctrl_pm_select_sleep_state(dev);
 
 	return 0;
 }
@@ -794,8 +801,14 @@ static int gc13a0_probe(struct i2c_client *client)
 
 err_rpm:
 	pm_runtime_disable(dev);
+	if (!pm_runtime_status_suspended(dev))
+		gc13a0_power_off(dev);
 	pm_runtime_set_suspended(dev);
 	v4l2_subdev_cleanup(&gc13a0->sd);
+	media_entity_cleanup(&gc13a0->sd.entity);
+	v4l2_ctrl_handler_free(&gc13a0->ctrls);
+	return ret;
+
 err_entity:
 	media_entity_cleanup(&gc13a0->sd.entity);
 err_ctrls:
