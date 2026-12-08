@@ -160,9 +160,10 @@ static void gf_sendnlmsg(u8 event)
 {
 	struct sk_buff *skb;
 	struct nlmsghdr *nlh;
+	u32 pid = READ_ONCE(nl_pid);
 	int ret;
 
-	if (!nl_sk || !nl_pid)
+	if (!nl_sk || !pid)
 		return;
 
 	skb = nlmsg_new(MAX_NL_MSG_LEN, GFP_KERNEL);
@@ -175,12 +176,12 @@ static void gf_sendnlmsg(u8 event)
 		return;
 	}
 
+	memset(nlmsg_data(nlh), 0, MAX_NL_MSG_LEN);
 	((char *)nlmsg_data(nlh))[0] = event;
-	((char *)nlmsg_data(nlh))[1] = 0;
 	NETLINK_CB(skb).portid = 0;
 	NETLINK_CB(skb).dst_group = 0;
 
-	ret = netlink_unicast(nl_sk, skb, nl_pid, MSG_DONTWAIT);
+	ret = netlink_unicast(nl_sk, skb, pid, MSG_DONTWAIT);
 	if (ret < 0)
 		pr_err("failed to send netlink event to user space: %d\n", ret);
 }
@@ -188,6 +189,7 @@ static void gf_sendnlmsg(u8 event)
 static void gf_nl_data_ready(struct sk_buff *skb)
 {
 	struct nlmsghdr *nlh;
+	u32 pid;
 
 	if (!netlink_capable(skb, CAP_SYS_ADMIN))
 		return;
@@ -196,8 +198,9 @@ static void gf_nl_data_ready(struct sk_buff *skb)
 		return;
 
 	nlh = nlmsg_hdr(skb);
-	nl_pid = nlh->nlmsg_pid;
-	pr_debug("HAL netlink pid %u registered\n", nl_pid);
+	pid = nlh->nlmsg_pid;
+	WRITE_ONCE(nl_pid, pid);
+	pr_debug("HAL netlink pid %u registered\n", pid);
 }
 
 static int gf_netlink_init(void)
@@ -363,6 +366,7 @@ static void gf_shutdown_open_locked(struct gf_dev *gf_dev)
 	gf_dev->irq_enabled = false;
 	gf_dev->device_available = false;
 	regulator_disable(gf_dev->vdd);
+	regulator_set_load(gf_dev->vdd, 0);
 	gf_dev->opened = false;
 }
 
@@ -485,7 +489,7 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			retval = -EFAULT;
 			break;
 		}
-		nl_pid = pid;
+		WRITE_ONCE(nl_pid, pid);
 		dev_dbg(gf_dev->dev, "netlink pid %u bound via ioctl\n", pid);
 		break;
 	}
@@ -541,6 +545,7 @@ static int gf_open(struct inode *inode, struct file *filp)
 	rc = regulator_enable(gf_dev->vdd);
 	if (rc) {
 		dev_err(gf_dev->dev, "failed to enable vdd: %d\n", rc);
+		regulator_set_load(gf_dev->vdd, 0);
 		goto err_unlock;
 	}
 
@@ -578,6 +583,7 @@ static int gf_open(struct inode *inode, struct file *filp)
 
 err_vdd:
 	regulator_disable(gf_dev->vdd);
+	regulator_set_load(gf_dev->vdd, 0);
 err_unlock:
 	mutex_unlock(&gf_dev->lock);
 	return rc;
