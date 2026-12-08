@@ -110,8 +110,10 @@ struct nt36532e {
 	int pen_vibrator, pen_vibrator_error;
 	u8 pen_uplink, game_mode;
 	u8 panel_direction;
+	bool panel_direction_set;
 	u8 edge_deg, edge_dir;
 	u16 edge_y1, edge_y2;
+	bool edge_grid_set;
 	u8 pen_id[9];
 	bool pen_id_valid;
 	int last_error;
@@ -772,7 +774,8 @@ static void nvt_report_touch(struct nt36532e *ts, const u8 *d)
 		input_mt_slot(ts->input, id);
 		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
 		touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
-		input_report_abs(ts->input, ABS_MT_PRESSURE, pressure);
+		input_report_abs(ts->input, ABS_MT_PRESSURE,
+				 min_t(u32, pressure, ts->max_pressure));
 	}
 	/* DROP_UNUSED retires lifted contacts before pointer/BTN_TOUCH emulation. */
 	input_mt_sync_frame(ts->input);
@@ -1139,26 +1142,42 @@ static ssize_t panel_direction_show(struct device *dev,
 	return len;
 }
 
+static const u8 nvt_panel_dir_cmds[] = { 0xba, 0xbb, 0xbd, 0xbc };
+
+static int nvt_apply_edge_grid(struct nt36532e *ts, u8 deg, u8 dir,
+			       u16 y1, u16 y2)
+{
+	u8 payload[8] = {
+		NVT_EXT_CMD, NVT_EXT_EDGE_GRID,
+		deg, dir,
+		y1, y1 >> 8,
+		y2, y2 >> 8,
+	};
+
+	return nvt_host_payload(ts, payload, sizeof(payload));
+}
+
 static ssize_t panel_direction_store(struct device *dev,
 				     struct device_attribute *attr,
 				     const char *buf, size_t count)
 {
 	struct nt36532e *ts = dev_get_drvdata(dev);
-	static const u8 cmd[] = { 0xba, 0xbb, 0xbd, 0xbc };
 	unsigned int direction;
 	int ret;
 
 	ret = kstrtouint(buf, 0, &direction);
 	if (ret)
 		return ret;
-	if (direction > 3)
+	if (direction >= ARRAY_SIZE(nvt_panel_dir_cmds))
 		return -EINVAL;
 	mutex_lock(&ts->lock);
 	ret = nvt_pen_ready(ts);
 	if (!ret)
-		ret = nvt_host_command_only(ts, cmd[direction]);
-	if (!ret)
+		ret = nvt_host_command_only(ts, nvt_panel_dir_cmds[direction]);
+	if (!ret) {
 		ts->panel_direction = direction;
+		ts->panel_direction_set = true;
+	}
 	mutex_unlock(&ts->lock);
 	return ret ? ret : count;
 }
@@ -1182,30 +1201,22 @@ static ssize_t edge_grid_store(struct device *dev, struct device_attribute *attr
 {
 	struct nt36532e *ts = dev_get_drvdata(dev);
 	unsigned int deg, dir, y1, y2;
-	u8 payload[8];
 	int ret;
 
 	if (sscanf(buf, "%u,%u,%u,%u", &deg, &dir, &y1, &y2) != 4)
 		return -EINVAL;
 	if (deg > 255 || dir > 255 || y1 > 65535 || y2 > 65535)
 		return -EINVAL;
-	payload[0] = NVT_EXT_CMD;
-	payload[1] = NVT_EXT_EDGE_GRID;
-	payload[2] = deg;
-	payload[3] = dir;
-	payload[4] = y1;
-	payload[5] = y1 >> 8;
-	payload[6] = y2;
-	payload[7] = y2 >> 8;
 	mutex_lock(&ts->lock);
 	ret = nvt_pen_ready(ts);
 	if (!ret)
-		ret = nvt_host_payload(ts, payload, sizeof(payload));
+		ret = nvt_apply_edge_grid(ts, deg, dir, y1, y2);
 	if (!ret) {
 		ts->edge_deg = deg;
 		ts->edge_dir = dir;
 		ts->edge_y1 = y1;
 		ts->edge_y2 = y2;
+		ts->edge_grid_set = true;
 	}
 	mutex_unlock(&ts->lock);
 	return ret ? ret : count;
@@ -1336,7 +1347,8 @@ static int nvt_input_init(struct nt36532e *ts)
 	ts->input->id.bustype = BUS_SPI;
 	input_set_abs_params(ts->input, ABS_MT_POSITION_X, 0, ts->max_x, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0, ts->max_y, 0, 0);
-	input_set_abs_params(ts->input, ABS_MT_PRESSURE, 0, 1000, 0, 0);
+	input_set_abs_params(ts->input, ABS_MT_PRESSURE, 0, ts->max_pressure,
+			     0, 0);
 	input_set_capability(ts->input, EV_KEY, BTN_TOUCH);
 	__set_bit(INPUT_PROP_DIRECT, ts->input->propbit);
 	touchscreen_parse_properties(ts->input, true, &ts->prop);
@@ -1486,6 +1498,23 @@ static void nvt_resume_work(struct work_struct *work)
 					 nvt_game_mode_sub(ts->game_mode));
 		}
 	}
+	if (ts->panel_direction_set &&
+	    ts->panel_direction < ARRAY_SIZE(nvt_panel_dir_cmds)) {
+		int dir_ret = nvt_host_command_only(ts,
+					nvt_panel_dir_cmds[ts->panel_direction]);
+
+		if (dir_ret)
+			dev_warn(dev, "panel direction %u restore failed: %d\n",
+				 ts->panel_direction, dir_ret);
+	}
+	if (ts->edge_grid_set) {
+		int grid_ret = nvt_apply_edge_grid(ts, ts->edge_deg,
+						   ts->edge_dir, ts->edge_y1,
+						   ts->edge_y2);
+
+		if (grid_ret)
+			dev_warn(dev, "edge grid restore failed: %d\n", grid_ret);
+	}
 	dev_info(dev,
 		 "touch start %llu complete: firmware ready, IRQ %d armed\n",
 		 ts->starts, ts->spi->irq);
@@ -1577,8 +1606,8 @@ static int nt36532e_probe(struct spi_device *spi)
 				     &ts->max_y))
 		ts->max_y = 30000;
 	if (device_property_read_u32(&spi->dev, "touchscreen-max-pressure",
-				     &ts->max_pressure))
-		ts->max_pressure = 4095;
+				     &ts->max_pressure) || !ts->max_pressure)
+		ts->max_pressure = 1000;
 	if (device_property_read_u32(&spi->dev, "novatek,pen-max-pressure",
 				     &ts->pen_max_pressure))
 		ts->pen_max_pressure = 16383;
