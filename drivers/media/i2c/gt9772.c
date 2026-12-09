@@ -48,6 +48,7 @@
 #define GT9772B_MIN_FOCUS_POS		160
 #define GT9772B_MAX_FOCUS_POS		560
 #define GT9772B_DEFAULT_FOCUS_POS	220
+/* Generic GT9772 park. The TB520FU module parks at its minimum instead. */
 #define GT9772_PARK_FOCUS_POS		40
 #define GT9772_RAMP_STEP		16
 #define GT9772_RAMP_DELAY_US		7000
@@ -63,6 +64,7 @@ struct gt9772_variant {
 	unsigned int min_focus;
 	unsigned int max_focus;
 	unsigned int default_focus;
+	unsigned int park_focus;
 };
 
 struct gt9772 {
@@ -104,6 +106,7 @@ static const struct gt9772_variant gt9772_variant = {
 	.min_focus = 0,
 	.max_focus = GT9772_MAX_FOCUS_POS,
 	.default_focus = GT9772_DEFAULT_FOCUS_POS,
+	.park_focus = GT9772_PARK_FOCUS_POS,
 };
 
 static const struct gt9772_variant gt9772b_variant = {
@@ -115,6 +118,8 @@ static const struct gt9772_variant gt9772b_variant = {
 	.min_focus = GT9772B_MIN_FOCUS_POS,
 	.max_focus = GT9772B_MAX_FOCUS_POS,
 	.default_focus = GT9772B_DEFAULT_FOCUS_POS,
+	/* Code 40 is past the mechanical stop on this module. */
+	.park_focus = GT9772B_MIN_FOCUS_POS,
 };
 
 static inline struct gt9772 *to_gt9772(struct v4l2_subdev *sd)
@@ -237,7 +242,7 @@ static int gt9772_suspend(struct device *dev)
 	int ret;
 
 	ret = gt9772_move_toward(gt9772, gt9772->focus->val,
-				 GT9772_PARK_FOCUS_POS);
+				 gt9772->variant->park_focus);
 	if (ret)
 		dev_warn(dev, "failed to park lens: %d\n", ret);
 
@@ -254,11 +259,11 @@ static int gt9772_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	ret = gt9772_write_focus(gt9772, GT9772_PARK_FOCUS_POS);
+	ret = gt9772_write_focus(gt9772, gt9772->variant->park_focus);
 	if (ret)
 		goto err_power_off;
 
-	ret = gt9772_move_toward(gt9772, GT9772_PARK_FOCUS_POS,
+	ret = gt9772_move_toward(gt9772, gt9772->variant->park_focus,
 				 gt9772->focus->val);
 	if (ret)
 		goto err_power_off;
