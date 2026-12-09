@@ -412,6 +412,7 @@ error:
 static int nt36532_enable(struct drm_panel *panel)
 {
 	struct nt36532 *ctx = to_nt36532(panel);
+	int staged_mode = 0;
 
 	nt36532_trace_ctx(ctx, "enable");
 	if (!ctx->backlight) {
@@ -426,11 +427,12 @@ static int nt36532_enable(struct drm_panel *panel)
 
 	mutex_lock(&ctx->lock);
 	ctx->enabled = true;
+	staged_mode = ctx->post_kickoff_mode_plus_one;
 	mutex_unlock(&ctx->lock);
 
 	ctx->backlight_crtc = ctx->connector->state->crtc;
 	WRITE_ONCE(ctx->backlight_pending, true);
-	if (!ctx->post_kickoff_mode_plus_one)
+	if (!staged_mode)
 		schedule_work(&ctx->backlight_work);
 
 	return 0;
@@ -1131,11 +1133,13 @@ static int nt36532_mode_switch(struct drm_panel *panel,
 		bool to_120 = nt36532_mode_allows_pen(
 			&ctx->panel_info->modes[new_index]);
 
+		mutex_lock(&ctx->lock);
 		ctx->pre_kickoff_stage1 = to_120 ? 0 : 2;
 		ctx->post_kickoff_enable_touch = !to_120;
 		ctx->post_kickoff_mode_plus_one = new_index + 1;
 		nt36532_trace_ctx(ctx, to_120 ? "seamless arm 144 to 120" :
 						"seamless arm 120 to 144");
+		mutex_unlock(&ctx->lock);
 		return 0;
 	}
 
@@ -1143,12 +1147,18 @@ static int nt36532_mode_switch(struct drm_panel *panel,
 	 * Caihong nt36532_mode_switch: 0xb2, 64 ms, 0xb3, while video stays up.
 	 * This only runs for a same-page VFP change. 144 arms 0x78=0x80 inside
 	 * write_refresh; the pen page does not touch the gate.
+	 * write_refresh takes ctx->lock itself, so clear the staged flags
+	 * first and do not hold the lock across that call.
 	 */
+	mutex_lock(&ctx->lock);
 	nt36532_clear_staged(ctx);
+	mutex_unlock(&ctx->lock);
 	ret = nt36532_write_refresh(ctx, old_index, new_index);
 
 	if (ret) {
+		mutex_lock(&ctx->lock);
 		ctx->force_reset = true;
+		mutex_unlock(&ctx->lock);
 		return -EIO;
 	}
 
@@ -1364,9 +1374,11 @@ void nt36532_pre_kickoff(struct drm_panel *panel, nt36532_write_set_fn *write_se
 		 * Keep post_kickoff_enable_touch so stage3 can still try to
 		 * re-arm the gate. Clear only the mode commit index.
 		 */
+		mutex_lock(&ctx->lock);
 		ctx->post_kickoff_mode_plus_one = 0;
 		ctx->programmed_index = -1;
 		ctx->force_reset = true;
+		mutex_unlock(&ctx->lock);
 		dev_err(&ctx->dsi[0]->dev, "Pre-kickoff stage1 failed: %d\n", ret);
 	}
 }
@@ -1434,8 +1446,10 @@ void nt36532_post_kickoff(struct drm_panel *panel, nt36532_write_set_fn *write_s
 		mutex_unlock(&ctx->lock);
 	}
 	if (ret) {
+		mutex_lock(&ctx->lock);
 		ctx->programmed_index = -1;
 		ctx->force_reset = true;
+		mutex_unlock(&ctx->lock);
 		dev_err(&ctx->dsi[0]->dev, "Post-kickoff refresh failed: %d\n", ret);
 		return;
 	}
