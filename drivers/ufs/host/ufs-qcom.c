@@ -1456,6 +1456,16 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 	case PRE_CHANGE:
 		if (on) {
 			ufs_qcom_icc_update_bw(host);
+			/*
+			 * Link-off suspend left the device in reset, then
+			 * turned VCC off. A deep s2idle can drop that GPIO, so
+			 * the part would otherwise come out of reset while
+			 * its rails are ramping. Drive the line again before
+			 * the PHY and refclk start. ufs_qcom_device_reset()
+			 * releases it once the rails are up.
+			 */
+			if (ufs_qcom_is_link_off(hba))
+				ufs_qcom_device_reset_ctrl(hba, true);
 			if (ufs_qcom_is_link_hibern8(hba)) {
 				err = ufs_qcom_enable_lane_clks(host);
 				if (err) {
@@ -2241,14 +2251,18 @@ static int ufs_qcom_device_reset(struct ufs_hba *hba)
 		return -EOPNOTSUPP;
 
 	/*
-	 * The UFS device shall detect reset pulses of 1us, sleep for 10us to
-	 * be on the safe side.
+	 * A 1us pulse is only a real reset when suspend's assert is still
+	 * latched. After s2idle has collapsed CX, that latch is gone and
+	 * this pulse is the power-on reset. Hold it for the same 10ms the
+	 * suspend path uses so the device can finish its reset routine
+	 * with VCC already on, then wait for the line to settle before
+	 * link startup.
 	 */
 	ufs_qcom_device_reset_ctrl(hba, true);
-	usleep_range(10, 15);
+	usleep_range(10000, 11000);
 
 	ufs_qcom_device_reset_ctrl(hba, false);
-	usleep_range(10, 15);
+	usleep_range(1000, 1100);
 
 	return 0;
 }
