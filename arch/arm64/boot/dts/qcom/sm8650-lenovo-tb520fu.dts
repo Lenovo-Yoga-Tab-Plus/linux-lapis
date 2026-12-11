@@ -52,8 +52,8 @@
 
 	/*
 	 * Board NTC thermistors from the stock tree (channel numbers match
-	 * live_merged.dts). Skin drives CPU/GPU cooling; the others are
-	 * visible for monitoring and for later HBM clamp.
+	 * live_merged.dts). quiet-therm drives CPU/GPU cooling (stock
+	 * thermal-engine case 0); the others are visible for monitoring.
 	 */
 	thermal-zones {
 		skin-msm-therm {
@@ -83,62 +83,140 @@
 			};
 
 			/*
-			 * Graduated states, not THERMAL_NO_LIMIT: with no limit
-			 * the power_allocator governor clamped every cluster
-			 * and the GPU to roughly half speed the moment skin
-			 * crossed the trip, then released below it. That
-			 * bang-bang cycle swung PUBG between 120 fps and
-			 * ~70 fps and hitched on every cap transition. States
-			 * count down from the top frequency (cpufreq cooling)
-			 * / up the OPP list (devfreq GPU): trip0 caps cpu7 at
-			 * 2380 MHz and the GPU at 770 MHz, trip1 caps cpu7 at
-			 * 2035 MHz and the GPU at 720 MHz. Trips sit at 51/56 C
-			 * on this board thermistor: the touch-surface zones
-			 * read ~33 C when it reads 55 C, and the 95 C die trips
-			 * below remain the silicon protection.
+			 * No kernel cooling maps: stock limits by skin in
+			 * userspace (thermal-engine USER_BACK_TEMP fusion),
+			 * and its kernel skin zone carries only dummy 125 C
+			 * trips. This zone is monitoring plus the 90 C
+			 * critical below. The invented 51/56 C maps that used
+			 * to live here clamped everything to half speed in a
+			 * bang-bang cycle; quiet-therm below does the real
+			 * limiting, as stock case 0 does.
 			 */
-			cooling-maps {
-				map0 {
-					trip = <&skin_alert>;
-					cooling-device =
-						<&cpu0 0 4>,
-						<&cpu1 0 4>,
-						<&cpu2 0 10>,
-						<&cpu3 0 10>,
-						<&cpu4 0 10>,
-						<&cpu5 0 8>,
-						<&cpu6 0 12>,
-						<&cpu7 0 12>,
-						<&gpu 0 2>,
-						<&backlight 1 1>;
-				};
-
-				map1 {
-					trip = <&skin_hot>;
-					cooling-device =
-						<&cpu0 0 6>,
-						<&cpu1 0 6>,
-						<&cpu2 0 14>,
-						<&cpu3 0 14>,
-						<&cpu4 0 14>,
-						<&cpu5 0 12>,
-						<&cpu6 0 16>,
-						<&cpu7 0 16>,
-						<&gpu 0 3>,
-						<&backlight 2 2>;
-				};
-			};
 		};
 
+		/*
+		 * Stock thermal-engine case 0 (thermal-engine_cpu_0.conf /
+		 * thermal-engine_gpu_0.conf), verbatim thresholds and caps:
+		 * sensor quiet-therm, simple-sampling steps every 2 C.
+		 * cpu-cluster1/2 are the two A720 policies, cpu-cluster3 is
+		 * the X4 prime; the little cluster is never capped by stock
+		 * userspace. States count down from the top frequency for
+		 * cpufreq cooling (2630400 = policy2 state 8 / policy5
+		 * state 5, etc.) and down the OPP list for the GPU
+		 * (834 MHz = state 1, 720 = 3, 629 = 5, 500 = 7).
+		 */
 		quiet-therm {
-			polling-delay = <5000>;
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
 			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX2_GPIO_100K_PU(1)>;
 
 			trips {
-				quiet_alert: trip0 {
-					temperature = <55000>;
+				quiet40: trip0 {
+					temperature = <40000>;
 					hysteresis = <2000>;
 					type = "passive";
+				};
+
+				quiet42: trip1 {
+					temperature = <42000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				quiet44: trip2 {
+					temperature = <44000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				quiet46: trip3 {
+					temperature = <46000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				quiet48: trip4 {
+					temperature = <48000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				quiet50: trip5 {
+					temperature = <50000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&quiet40>;
+					cooling-device =
+						<&cpu2 0 8>,
+						<&cpu3 0 8>,
+						<&cpu4 0 8>,
+						<&cpu5 0 5>,
+						<&cpu6 0 5>,
+						<&cpu7 0 6>;
+				};
+
+				map1 {
+					trip = <&quiet42>;
+					cooling-device =
+						<&cpu2 0 13>,
+						<&cpu3 0 13>,
+						<&cpu4 0 13>,
+						<&cpu5 0 10>,
+						<&cpu6 0 10>,
+						<&cpu7 0 13>;
+				};
+
+				map2 {
+					trip = <&quiet44>;
+					cooling-device =
+						<&cpu2 0 18>,
+						<&cpu3 0 18>,
+						<&cpu4 0 18>,
+						<&cpu5 0 15>,
+						<&cpu6 0 15>,
+						<&cpu7 0 18>,
+						<&gpu 0 1>;
+				};
+
+				map3 {
+					trip = <&quiet46>;
+					cooling-device =
+						<&cpu2 0 21>,
+						<&cpu3 0 21>,
+						<&cpu4 0 21>,
+						<&cpu5 0 18>,
+						<&cpu6 0 18>,
+						<&cpu7 0 21>,
+						<&gpu 0 3>;
+				};
+
+				map4 {
+					trip = <&quiet48>;
+					cooling-device =
+						<&cpu2 0 25>,
+						<&cpu3 0 25>,
+						<&cpu4 0 25>,
+						<&cpu5 0 22>,
+						<&cpu6 0 22>,
+						<&cpu7 0 25>,
+						<&gpu 0 5>;
+				};
+
+				map5 {
+					trip = <&quiet50>;
+					cooling-device =
+						<&cpu2 0 25>,
+						<&cpu3 0 25>,
+						<&cpu4 0 25>,
+						<&cpu5 0 22>,
+						<&cpu6 0 22>,
+						<&cpu7 0 25>,
+						<&gpu 0 7>;
 				};
 			};
 		};
@@ -282,16 +360,26 @@
 
 		/*
 		 * Little cores have a single sensor. cpu2-7 use the top
-		 * sensor. 95C passive matches the in-tree GPU zones;
-		 * downstream emergency trips sit next to the 110C critical.
+		 * sensor. Stock kernel emergency trips (live_merged.dts):
+		 * 108 C hist8 then 110 C hist10 for mid/perf/prime,
+		 * 110 C hist10 then 112 C hist12 for the little cluster.
+		 * Normal limiting is quiet-therm above, as in stock
+		 * userspace; these are the backstop, with the same
+		 * graduated states as before instead of NO_LIMIT.
 		 */
 		cpu0-thermal {
 			polling-delay-passive = <10>;
 
 			trips {
 				cpu0_passive: cpu0-passive {
-					temperature = <95000>;
-					hysteresis = <2000>;
+					temperature = <110000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+
+				cpu0_passive1: cpu0-passive1 {
+					temperature = <112000>;
+					hysteresis = <12000>;
 					type = "passive";
 				};
 			};
@@ -299,6 +387,11 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu0_passive>;
+					cooling-device = <&cpu0 0 6>;
+				};
+
+				map1 {
+					trip = <&cpu0_passive1>;
 					cooling-device = <&cpu0 0 6>;
 				};
 			};
@@ -309,8 +402,14 @@
 
 			trips {
 				cpu1_passive: cpu1-passive {
-					temperature = <95000>;
-					hysteresis = <2000>;
+					temperature = <110000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+
+				cpu1_passive1: cpu1-passive1 {
+					temperature = <112000>;
+					hysteresis = <12000>;
 					type = "passive";
 				};
 			};
@@ -318,6 +417,11 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu1_passive>;
+					cooling-device = <&cpu1 0 6>;
+				};
+
+				map1 {
+					trip = <&cpu1_passive1>;
 					cooling-device = <&cpu1 0 6>;
 				};
 			};
@@ -328,8 +432,14 @@
 
 			trips {
 				cpu2_passive: cpu2-passive {
-					temperature = <95000>;
-					hysteresis = <2000>;
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu2_passive1: cpu2-passive1 {
+					temperature = <110000>;
+					hysteresis = <10000>;
 					type = "passive";
 				};
 			};
@@ -337,6 +447,11 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu2_passive>;
+					cooling-device = <&cpu2 0 14>;
+				};
+
+				map1 {
+					trip = <&cpu2_passive1>;
 					cooling-device = <&cpu2 0 14>;
 				};
 			};
@@ -347,8 +462,14 @@
 
 			trips {
 				cpu3_passive: cpu3-passive {
-					temperature = <95000>;
-					hysteresis = <2000>;
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu3_passive1: cpu3-passive1 {
+					temperature = <110000>;
+					hysteresis = <10000>;
 					type = "passive";
 				};
 			};
@@ -356,6 +477,11 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu3_passive>;
+					cooling-device = <&cpu3 0 14>;
+				};
+
+				map1 {
+					trip = <&cpu3_passive1>;
 					cooling-device = <&cpu3 0 14>;
 				};
 			};
@@ -366,8 +492,14 @@
 
 			trips {
 				cpu4_passive: cpu4-passive {
-					temperature = <95000>;
-					hysteresis = <2000>;
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu4_passive1: cpu4-passive1 {
+					temperature = <110000>;
+					hysteresis = <10000>;
 					type = "passive";
 				};
 			};
@@ -375,6 +507,11 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu4_passive>;
+					cooling-device = <&cpu4 0 14>;
+				};
+
+				map1 {
+					trip = <&cpu4_passive1>;
 					cooling-device = <&cpu4 0 14>;
 				};
 			};
@@ -385,8 +522,14 @@
 
 			trips {
 				cpu5_passive: cpu5-passive {
-					temperature = <95000>;
-					hysteresis = <2000>;
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu5_passive1: cpu5-passive1 {
+					temperature = <110000>;
+					hysteresis = <10000>;
 					type = "passive";
 				};
 			};
@@ -394,6 +537,11 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu5_passive>;
+					cooling-device = <&cpu5 0 12>;
+				};
+
+				map1 {
+					trip = <&cpu5_passive1>;
 					cooling-device = <&cpu5 0 12>;
 				};
 			};
@@ -404,8 +552,14 @@
 
 			trips {
 				cpu6_passive: cpu6-passive {
-					temperature = <95000>;
-					hysteresis = <2000>;
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu6_passive1: cpu6-passive1 {
+					temperature = <110000>;
+					hysteresis = <10000>;
 					type = "passive";
 				};
 			};
@@ -413,6 +567,11 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu6_passive>;
+					cooling-device = <&cpu6 0 16>;
+				};
+
+				map1 {
+					trip = <&cpu6_passive1>;
 					cooling-device = <&cpu6 0 16>;
 				};
 			};
@@ -423,8 +582,14 @@
 
 			trips {
 				cpu7_passive: cpu7-passive {
-					temperature = <95000>;
-					hysteresis = <2000>;
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu7_passive1: cpu7-passive1 {
+					temperature = <110000>;
+					hysteresis = <10000>;
 					type = "passive";
 				};
 			};
@@ -432,6 +597,11 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu7_passive>;
+					cooling-device = <&cpu7 0 16>;
+				};
+
+				map1 {
+					trip = <&cpu7_passive1>;
 					cooling-device = <&cpu7 0 16>;
 				};
 			};
