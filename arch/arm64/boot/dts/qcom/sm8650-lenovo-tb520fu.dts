@@ -606,7 +606,280 @@
 				};
 			};
 		};
+		/*
+		 * Stock emergency trips for the bottom/middle TSENS
+		 * sensors (live_merged.dts cpu-*-bottom zones carry the
+		 * same 108/110 C pair as the top sensors; prime middle
+		 * also has the 100 C monitor trip). The dtsi critical
+		 * trip stays as the final stop.
+		 */
+		cpu2-bottom-thermal {
+			trips {
+				cpu2b_passive: trip-point2 {
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu2b_passive1: trip-point3 {
+					temperature = <110000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu2b_passive>;
+					cooling-device = <&cpu2 0 14>;
+				};
+
+				map1 {
+					trip = <&cpu2b_passive1>;
+					cooling-device = <&cpu2 0 14>;
+				};
+			};
+		};
+
+		cpu3-bottom-thermal {
+			trips {
+				cpu3b_passive: trip-point2 {
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu3b_passive1: trip-point3 {
+					temperature = <110000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu3b_passive>;
+					cooling-device = <&cpu3 0 14>;
+				};
+
+				map1 {
+					trip = <&cpu3b_passive1>;
+					cooling-device = <&cpu3 0 14>;
+				};
+			};
+		};
+
+		cpu4-bottom-thermal {
+			trips {
+				cpu4b_passive: trip-point2 {
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu4b_passive1: trip-point3 {
+					temperature = <110000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu4b_passive>;
+					cooling-device = <&cpu4 0 14>;
+				};
+
+				map1 {
+					trip = <&cpu4b_passive1>;
+					cooling-device = <&cpu4 0 14>;
+				};
+			};
+		};
+
+		cpu5-bottom-thermal {
+			trips {
+				cpu5b_passive: trip-point2 {
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu5b_passive1: trip-point3 {
+					temperature = <110000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu5b_passive>;
+					cooling-device = <&cpu5 0 12>;
+				};
+
+				map1 {
+					trip = <&cpu5b_passive1>;
+					cooling-device = <&cpu5 0 12>;
+				};
+			};
+		};
+
+		cpu6-bottom-thermal {
+			trips {
+				cpu6b_passive: trip-point2 {
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu6b_passive1: trip-point3 {
+					temperature = <110000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu6b_passive>;
+					cooling-device = <&cpu6 0 16>;
+				};
+
+				map1 {
+					trip = <&cpu6b_passive1>;
+					cooling-device = <&cpu6 0 16>;
+				};
+			};
+		};
+
+		cpu7-middle-thermal {
+			trips {
+				cpu7m_mon: trip-point2 {
+					temperature = <100000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				cpu7m_passive: trip-point3 {
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu7m_passive1: trip-point4 {
+					temperature = <110000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu7m_mon>;
+					cooling-device = <&cpu7 0 16>;
+				};
+
+				map1 {
+					trip = <&cpu7m_passive>;
+					cooling-device = <&cpu7 0 16>;
+				};
+
+				map2 {
+					trip = <&cpu7m_passive1>;
+					cooling-device = <&cpu7 0 16>;
+				};
+			};
+		};
+
+		cpu7-bottom-thermal {
+			trips {
+				cpu7b_passive: trip-point2 {
+					temperature = <108000>;
+					hysteresis = <8000>;
+					type = "passive";
+				};
+
+				cpu7b_passive1: trip-point3 {
+					temperature = <110000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu7b_passive>;
+					cooling-device = <&cpu7 0 16>;
+				};
+
+				map1 {
+					trip = <&cpu7b_passive1>;
+					cooling-device = <&cpu7 0 16>;
+				};
+			};
+		};
+
+		/*
+		 * Stock DDR zone: 90 C passive (hyst 5) throttles all
+		 * gold CPUs (stock NO_LIMIT; states match the quiet48
+		 * caps) plus the DDR cdev, which has no mainline driver.
+		 */
+		ddr-thermal {
+			trips {
+				ddr90: trip-point2 {
+					temperature = <90000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&ddr90>;
+					cooling-device =
+						<&cpu2 0 25>,
+						<&cpu3 0 25>,
+						<&cpu4 0 25>,
+						<&cpu5 0 22>,
+						<&cpu6 0 22>,
+						<&cpu7 0 25>;
+				};
+			};
+		};
+
+		/* Stock board NTCs missing from ours (dummy 125 C trips
+		 * in stock; real limits were thermal-engine userspace).
+		 * Channels added to pmk8550_vadc above. */
+		msm-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
+
+			trips {
+				msm_alert: trip0 {
+					temperature = <125000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+		};
+
+		usb-conn-therm {
+			polling-delay = <5000>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX4_THM_100K_PU(1)>;
+
+			trips {
+				usbconn_alert: trip0 {
+					temperature = <125000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+		};
+
 	};
+
+
 
 	/*
 	 * Stock lenovo,sys-temp. Publishes front/back/user/hbm estimates
@@ -1482,7 +1755,7 @@
  */
 &i2c0 {
 	clock-frequency = <1000000>;
-	pinctrl-0 = <&qup_i2c0_data_clk>, <&nfc_default>;
+	pinctrl-0 = <&qup_i2c0_data_clk>;
 	pinctrl-names = "default";
 	status = "okay";
 
@@ -1493,6 +1766,10 @@
 		interrupt-parent = <&tlmm>;
 		interrupts = <75 IRQ_TYPE_LEVEL_HIGH>;
 		enable-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&nfc_default>;
+		pinctrl-1 = <&nfc_sleep>;
 	};
 };
 
@@ -2168,7 +2445,7 @@
 		function = LED_FUNCTION_FLASH;
 		color = <LED_COLOR_ID_WHITE>;
 		led-sources = <1 4>;
-		led-max-microamp = <400000>;
+		led-max-microamp = <500000>;
 		flash-max-microamp = <1500000>;
 		flash-max-timeout-us = <1280000>;
 	};
@@ -2263,6 +2540,24 @@
 		qcom,pre-scaling = <1 1>;
 		qcom,adc-tm;
 	};
+	channel@144 {
+		reg = <ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
+		label = "msm-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
+	channel@147 {
+		reg = <ADC5_GEN3_AMUX4_THM_100K_PU(1)>;
+		label = "usb-conn-therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		qcom,adc-tm;
+	};
+
 
 	channel@703 {
 		reg = <ADC5_GEN3_DIE_TEMP(7)>;
@@ -2376,11 +2671,44 @@
 
 /*
  * PM8550B high-voltage haptics. Stock qcom,hv-haptics@f000:
- * vmax 1700 mV, LRA period 5880 us, brake pattern ff 3f 1f.
- * hap_cfg SDAM is not described in this tree, so closed-loop brake
- * values are not stored across reboot. The Awinic I2C haptics stay
- * unwired: no source, and their pins are the keyboard and fingerprint.
+ * vmax 1700 mV, LRA period 5880 us, brake pattern ff 3f 1f, plus
+ * effect_0..5 / primitive_0..8 waveforms and the hap_cfg SDAM cell
+ * (copied from live_merged.dts). The Awinic I2C haptics stay
+ * unwired: their stock IRQ/reset pins collide with the fingerprint
+ * IRQ and keyboard-cover TX-enable in stock's own tree.
  */
+/* Stock gpuss tj hysteresis is 5000 (dtsi default is 1000). */
+&gpu0_alert0 {
+	hysteresis = <5000>;
+};
+&gpu1_alert0 {
+	hysteresis = <5000>;
+};
+&gpu2_alert0 {
+	hysteresis = <5000>;
+};
+&gpu3_alert0 {
+	hysteresis = <5000>;
+};
+&gpu4_alert0 {
+	hysteresis = <5000>;
+};
+&gpu5_alert0 {
+	hysteresis = <5000>;
+};
+&gpu6_alert0 {
+	hysteresis = <5000>;
+};
+&gpu7_alert0 {
+	hysteresis = <5000>;
+};
+
+&pmk8550 {
+	hap_cfg_sdam: sdam@9d00 {
+		compatible = "qcom,spmi-sdam";
+		reg = <0x9d00>;
+	};
+};
 &pm8550b {
 	pm8550b_haptics: haptics@f000 {
 		compatible = "qcom,hv-haptics";
@@ -2393,6 +2721,144 @@
 		qcom,lra-period-us = <5880>;
 		qcom,drv-sig-shape = <1>;
 		qcom,brake-sig-shape = <1>;
+		nvmem = <&hap_cfg_sdam>;
+		nvmem-names = "hap_cfg_sdam";
+
+				effect_0 {
+					qcom,effect-id = <0>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0x1f 0x00 0x00 0x3f 0x00 0x00 0x5f 0x00 0x00 0x7f 0x00 0x00 0x17f 0x00 0x00 0x15f 0x00 0x00 0x13f 0x00 0x00 0x11f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+						qcom,wf-pattern-preload;
+					qcom,wf-auto-res-disable;
+				};
+
+				effect_1 {
+					qcom,effect-id = <1>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0x1f 0x00 0x00 0x3f 0x00 0x00 0x5f 0x00 0x00 0x7f 0x00 0x00 0x17f 0x00 0x00 0x15f 0x00 0x00 0x13f 0x00 0x00 0x11f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				effect_2 {
+					qcom,effect-id = <2>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0x1f 0x00 0x00 0x3f 0x00 0x00 0x5f 0x00 0x00 0x7f 0x00 0x00 0x17f 0x00 0x00 0x15f 0x00 0x00 0x13f 0x00 0x00 0x11f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				effect_3 {
+					qcom,effect-id = <3>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0x1f 0x00 0x00 0x3f 0x00 0x00 0x5f 0x00 0x00 0x7f 0x00 0x00 0x17f 0x00 0x00 0x15f 0x00 0x00 0x13f 0x00 0x00 0x11f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				effect_4 {
+					qcom,effect-id = <4>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0x1f 0x00 0x00 0x3f 0x00 0x00 0x5f 0x00 0x00 0x7f 0x00 0x00 0x17f 0x00 0x00 0x15f 0x00 0x00 0x13f 0x00 0x00 0x11f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				effect_5 {
+					qcom,effect-id = <5>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0x1f 0x00 0x00 0x3f 0x00 0x00 0x5f 0x00 0x00 0x7f 0x00 0x00 0x17f 0x00 0x00 0x15f 0x00 0x00 0x13f 0x00 0x00 0x11f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				primitive_0 {
+					qcom,primitive-id = <0>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0x00 0x00 0x00 0x00 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				primitive_1 {
+					qcom,primitive-id = <1>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0xff 0x00 0x00 0x7f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				primitive_2 {
+					qcom,primitive-id = <2>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0xff 0x00 0x00 0x7f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				primitive_3 {
+					qcom,primitive-id = <3>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0xff 0x00 0x00 0x7f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				primitive_4 {
+					qcom,primitive-id = <4>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0xff 0x00 0x00 0x7f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				primitive_5 {
+					qcom,primitive-id = <5>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0xff 0x00 0x00 0x7f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				primitive_6 {
+					qcom,primitive-id = <6>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0xff 0x00 0x00 0x7f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				primitive_7 {
+					qcom,primitive-id = <7>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0xff 0x00 0x00 0x7f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
+
+				primitive_8 {
+					qcom,primitive-id = <8>;
+					qcom,wf-vmax-mv = <1800>;
+					qcom,wf-pattern-data = <0xff 0x00 0x00 0x7f 0x00 0x00>;
+					qcom,wf-pattern-period-us = <5880>;
+					qcom,wf-brake-pattern = [00 00 00];
+					qcom,wf-auto-res-disable;
+				};
 
 		qcom,hap-swr-slave-reg {
 			regulator-name = "hap-swr-slave-reg";
@@ -2626,7 +3092,7 @@
 		bias-disable;
 	};
 
-	/* NFC: irq gpio75, enable gpio34, clkreq gpio35 (input only). */
+	/* NFC: irq gpio75; ven gpio34 + clkreq gpio35 grouped bias-disable (stock). */
 	nfc_default: nfc-default-state {
 		irq-pins {
 			pins = "gpio75";
@@ -2637,18 +3103,27 @@
 		};
 
 		enable-pins {
-			pins = "gpio34";
+			pins = "gpio34", "gpio35";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-disable;
 		};
+	};
 
-		clkreq-pins {
-			pins = "gpio35";
+	nfc_sleep: nfc-sleep-state {
+		irq-pins {
+			pins = "gpio75";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-pull-down;
 			input-enable;
+		};
+
+		enable-pins {
+			pins = "gpio34", "gpio35";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
 		};
 	};
 
@@ -2892,6 +3367,13 @@
 		function = "gpio";
 		drive-strength = <16>;
 		bias-pull-down;
+
+		swctrl-pins {
+			pins = "gpio19";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
 	};
 };
 
