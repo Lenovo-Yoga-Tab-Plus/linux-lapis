@@ -848,28 +848,18 @@
 			};
 		};
 
-		/* Stock board NTCs missing from ours (dummy 125 C trips
+		/* Stock board NTC missing from ours (dummy 125 C trip
 		 * in stock; real limits were thermal-engine userspace).
-		 * Channels added to pmk8550_vadc above. */
+		 * Channel added to pmk8550_vadc above. The stock
+		 * usb-conn-therm (PM8550 AMUX4) input is unpopulated on
+		 * this board and reads -41 C, so it is not added; the
+		 * PM8550B-side usb1-conn-therm above covers the port. */
 		msm-therm {
 			polling-delay = <5000>;
 			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
 
 			trips {
 				msm_alert: trip0 {
-					temperature = <125000>;
-					hysteresis = <2000>;
-					type = "passive";
-				};
-			};
-		};
-
-		usb-conn-therm {
-			polling-delay = <5000>;
-			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX4_THM_100K_PU(1)>;
-
-			trips {
-				usbconn_alert: trip0 {
 					temperature = <125000>;
 					hysteresis = <2000>;
 					type = "passive";
@@ -2543,15 +2533,6 @@
 	channel@144 {
 		reg = <ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
 		label = "msm-therm";
-		qcom,ratiometric;
-		qcom,hw-settle-time = <200>;
-		qcom,pre-scaling = <1 1>;
-		qcom,adc-tm;
-	};
-
-	channel@147 {
-		reg = <ADC5_GEN3_AMUX4_THM_100K_PU(1)>;
-		label = "usb-conn-therm";
 		qcom,ratiometric;
 		qcom,hw-settle-time = <200>;
 		qcom,pre-scaling = <1 1>;
