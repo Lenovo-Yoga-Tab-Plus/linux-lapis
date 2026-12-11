@@ -82,25 +82,46 @@
 				};
 			};
 
+			/*
+			 * Graduated states, not THERMAL_NO_LIMIT: with no limit
+			 * the power_allocator governor clamped every cluster
+			 * and the GPU to roughly half speed the moment skin
+			 * crossed 46 C, then released as it cooled below 44 C.
+			 * That bang-bang cycle swung PUBG between 120 fps and
+			 * ~70 fps. States count down from the top frequency
+			 * (cpufreq cooling) / up the OPP list (devfreq GPU):
+			 * trip0 caps cpu7 at 2380 MHz and the GPU at 770 MHz,
+			 * trip1 caps cpu7 at 1939 MHz and the GPU at 629 MHz.
+			 */
 			cooling-maps {
 				map0 {
 					trip = <&skin_alert>;
 					cooling-device =
-						<&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-						<&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-						<&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-						<&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-						<&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-						<&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-						<&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-						<&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
-						<&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu0 0 4>,
+						<&cpu1 0 4>,
+						<&cpu2 0 10>,
+						<&cpu3 0 10>,
+						<&cpu4 0 10>,
+						<&cpu5 0 8>,
+						<&cpu6 0 12>,
+						<&cpu7 0 12>,
+						<&gpu 0 2>,
 						<&backlight 1 1>;
 				};
 
 				map1 {
 					trip = <&skin_hot>;
-					cooling-device = <&backlight 2 2>;
+					cooling-device =
+						<&cpu0 0 8>,
+						<&cpu1 0 8>,
+						<&cpu2 0 16>,
+						<&cpu3 0 16>,
+						<&cpu4 0 16>,
+						<&cpu5 0 14>,
+						<&cpu6 0 18>,
+						<&cpu7 0 18>,
+						<&gpu 0 5>,
+						<&backlight 2 2>;
 				};
 			};
 		};
