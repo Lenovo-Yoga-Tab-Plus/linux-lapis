@@ -63,18 +63,18 @@
 
 			trips {
 				skin_alert: trip0 {
-					temperature = <46000>;
+					temperature = <51000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 
 				skin_hot: trip1 {
-					temperature = <50000>;
+					temperature = <56000>;
 					hysteresis = <2000>;
 					type = "passive";
 				};
 
-				/* Well above skin_hot (50 C); normal use stays under this. */
+				/* Well above skin_hot (56 C); normal use stays under this. */
 				skin_crit: trip2 {
 					temperature = <90000>;
 					hysteresis = <2000>;
@@ -86,12 +86,16 @@
 			 * Graduated states, not THERMAL_NO_LIMIT: with no limit
 			 * the power_allocator governor clamped every cluster
 			 * and the GPU to roughly half speed the moment skin
-			 * crossed 46 C, then released as it cooled below 44 C.
-			 * That bang-bang cycle swung PUBG between 120 fps and
-			 * ~70 fps. States count down from the top frequency
-			 * (cpufreq cooling) / up the OPP list (devfreq GPU):
-			 * trip0 caps cpu7 at 2380 MHz and the GPU at 770 MHz,
-			 * trip1 caps cpu7 at 1939 MHz and the GPU at 629 MHz.
+			 * crossed the trip, then released below it. That
+			 * bang-bang cycle swung PUBG between 120 fps and
+			 * ~70 fps and hitched on every cap transition. States
+			 * count down from the top frequency (cpufreq cooling)
+			 * / up the OPP list (devfreq GPU): trip0 caps cpu7 at
+			 * 2380 MHz and the GPU at 770 MHz, trip1 caps cpu7 at
+			 * 2035 MHz and the GPU at 720 MHz. Trips sit at 51/56 C
+			 * on this board thermistor: the touch-surface zones
+			 * read ~33 C when it reads 55 C, and the 95 C die trips
+			 * below remain the silicon protection.
 			 */
 			cooling-maps {
 				map0 {
@@ -112,15 +116,15 @@
 				map1 {
 					trip = <&skin_hot>;
 					cooling-device =
-						<&cpu0 0 8>,
-						<&cpu1 0 8>,
-						<&cpu2 0 16>,
-						<&cpu3 0 16>,
-						<&cpu4 0 16>,
-						<&cpu5 0 14>,
-						<&cpu6 0 18>,
-						<&cpu7 0 18>,
-						<&gpu 0 5>,
+						<&cpu0 0 6>,
+						<&cpu1 0 6>,
+						<&cpu2 0 14>,
+						<&cpu3 0 14>,
+						<&cpu4 0 14>,
+						<&cpu5 0 12>,
+						<&cpu6 0 16>,
+						<&cpu7 0 16>,
+						<&gpu 0 3>,
 						<&backlight 2 2>;
 				};
 			};
@@ -295,7 +299,7 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu0_passive>;
-					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu0 0 6>;
 				};
 			};
 		};
@@ -314,7 +318,7 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu1_passive>;
-					cooling-device = <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu1 0 6>;
 				};
 			};
 		};
@@ -333,7 +337,7 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu2_passive>;
-					cooling-device = <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu2 0 14>;
 				};
 			};
 		};
@@ -352,7 +356,7 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu3_passive>;
-					cooling-device = <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu3 0 14>;
 				};
 			};
 		};
@@ -371,7 +375,7 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu4_passive>;
-					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu4 0 14>;
 				};
 			};
 		};
@@ -390,7 +394,7 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu5_passive>;
-					cooling-device = <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu5 0 12>;
 				};
 			};
 		};
@@ -409,7 +413,7 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu6_passive>;
-					cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu6 0 16>;
 				};
 			};
 		};
@@ -428,7 +432,7 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu7_passive>;
-					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu7 0 16>;
 				};
 			};
 		};
