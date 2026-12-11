@@ -1499,7 +1499,8 @@ static int qcom_battmgr_usb_set_property(struct power_supply *psy,
 	int ret;
 
 	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT ||
-	    !battmgr->oneplus_pps_read_buffer)
+	    !(battmgr->oneplus_pps_read_buffer ||
+	      of_machine_is_compatible("lenovo,tb520fu")))
 		return -EINVAL;
 	if (!battmgr->service_up)
 		return -ENOTCONN;
@@ -1522,7 +1523,8 @@ static int qcom_battmgr_usb_property_is_writeable(
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 
 	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT &&
-	       battmgr->oneplus_pps_read_buffer;
+	       (battmgr->oneplus_pps_read_buffer ||
+		of_machine_is_compatible("lenovo,tb520fu"));
 }
 
 static int qcom_battmgr_oneplus_read_cp_adc(struct power_supply *cp_psy,
