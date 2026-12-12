@@ -413,30 +413,49 @@ static void nt36532_backlight_work(struct work_struct *work)
 	struct nt36532 *ctx = container_of(work, struct nt36532, backlight_work);
 	struct drm_crtc *crtc = ctx->backlight_crtc;
 	struct device *dev = &ctx->dsi[0]->dev;
+	bool lapis = ctx->panel_info->supplies == lapis_supplies;
 	u64 first_vblank;
 	long completed;
 	int ret;
 
-	ret = drm_crtc_vblank_get(crtc);
-	if (ret)
-		goto error;
-
-	first_vblank = drm_crtc_vblank_count(crtc);
-	completed = wait_event_timeout(*drm_crtc_vblank_waitqueue(crtc),
-			!READ_ONCE(ctx->backlight_pending) ||
-			drm_crtc_vblank_count(crtc) - first_vblank >= 2,
-			msecs_to_jiffies(250));
-	drm_crtc_vblank_put(crtc);
-
 	if (!READ_ONCE(ctx->backlight_pending))
 		return;
-	if (!completed) {
-		ret = -ETIMEDOUT;
-		goto error;
+
+	ret = drm_crtc_vblank_get(crtc);
+	if (!ret) {
+		first_vblank = drm_crtc_vblank_count(crtc);
+		completed = wait_event_timeout(*drm_crtc_vblank_waitqueue(crtc),
+				!READ_ONCE(ctx->backlight_pending) ||
+				drm_crtc_vblank_count(crtc) - first_vblank >= 2,
+				msecs_to_jiffies(250));
+		drm_crtc_vblank_put(crtc);
+		if (!completed)
+			ret = -ETIMEDOUT;
+	} else if (lapis) {
+		/* Give scanout the same settling time if vblank is unavailable. */
+		msleep(250);
 	}
 
-	/* Init already sent 0x11 and 0x29. This only turns the backlight on. */
+	/*
+	 * On Lapis, resume can leave the CRTC scanning without two reported
+	 * vblanks. Init has already sent sleep-out and display-on. Do not
+	 * leave the backlight blanked for the rest of this enable cycle.
+	 * Disable clears pending and drains this worker before panel power-off.
+	 */
+	if (!READ_ONCE(ctx->backlight_pending))
+		return;
+	if (ret && !lapis)
+		goto error;
+	if (ret)
+		dev_warn_ratelimited(dev, "Vblank wait failed (%d), using settled panel\n", ret);
+
 	ret = backlight_enable(ctx->backlight);
+	if (lapis && ret == -ETIMEDOUT) {
+		msleep(50);
+		if (!READ_ONCE(ctx->backlight_pending))
+			return;
+		ret = backlight_enable(ctx->backlight);
+	}
 	if (!ret) {
 		WRITE_ONCE(ctx->backlight_pending, false);
 		return;
@@ -445,7 +464,7 @@ static void nt36532_backlight_work(struct work_struct *work)
 	backlight_disable(ctx->backlight);
 error:
 	WRITE_ONCE(ctx->backlight_pending, false);
-	dev_err(dev, "Failed to enable backlight after first frame: %d\n", ret);
+	dev_err(dev, "Backlight enable failed: %d\n", ret);
 }
 
 static int nt36532_enable(struct drm_panel *panel)
