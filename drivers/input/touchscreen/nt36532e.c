@@ -13,6 +13,7 @@
 #include <linux/input/mt.h>
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/property.h>
@@ -1459,12 +1460,19 @@ static int nvt_input_init(struct nt36532e *ts)
 }
 
 /* All state and SPI access below is serialized with the IRQ by ts->lock. */
+static void nvt_restore_touch_irq(struct nt36532e *ts)
+{
+	disable_irq_wake(ts->spi->irq);
+	if (irq_set_irq_type(ts->spi->irq, IRQ_TYPE_EDGE_FALLING))
+		dev_warn(&ts->spi->dev, "failed to restore touch IRQ trigger\n");
+}
+
 static void nvt_disarm_gesture(struct nt36532e *ts)
 {
 	if (!ts->gesture_armed)
 		return;
 	disable_irq_nosync(ts->spi->irq);
-	disable_irq_wake(ts->spi->irq);
+	nvt_restore_touch_irq(ts);
 	ts->gesture_armed = false;
 	ts->gesture_pending = false;
 }
@@ -1484,7 +1492,11 @@ static void nvt_stop_events(struct nt36532e *ts, bool allow_wake)
 	ts->pen_vibrator = -1;
 	ts->stops++;
 	if (allow_wake && ts->panel_follower.panel && device_may_wakeup(&ts->spi->dev) &&
-	    !enable_irq_wake(ts->spi->irq)) {
+	    !irq_set_irq_type(ts->spi->irq, IRQ_TYPE_EDGE_RISING)) {
+		if (enable_irq_wake(ts->spi->irq)) {
+			irq_set_irq_type(ts->spi->irq, IRQ_TYPE_EDGE_FALLING);
+			goto sleep;
+		}
 		ts->sleep_error = nvt_write_addr(ts, host_cmd, NVT_CMD_GESTURE);
 		if (!ts->sleep_error) {
 			msleep(50);
@@ -1492,10 +1504,11 @@ static void nvt_stop_events(struct nt36532e *ts, bool allow_wake)
 			enable_irq(ts->spi->irq);
 			goto release;
 		}
-		disable_irq_wake(ts->spi->irq);
+		nvt_restore_touch_irq(ts);
 		dev_warn(&ts->spi->dev, "gesture command failed: %d\n",
 			 ts->sleep_error);
 	}
+sleep:
 	ts->sleep_error = nvt_write_addr(ts, host_cmd, NVT_CMD_SLEEP);
 	if (ts->sleep_error)
 		dev_warn(&ts->spi->dev, "sleep command failed: %d\n",
