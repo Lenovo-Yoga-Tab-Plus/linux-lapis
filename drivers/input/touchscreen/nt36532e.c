@@ -1487,6 +1487,7 @@ static void nvt_stop_events(struct nt36532e *ts, bool allow_wake)
 	    !enable_irq_wake(ts->spi->irq)) {
 		ts->sleep_error = nvt_write_addr(ts, host_cmd, NVT_CMD_GESTURE);
 		if (!ts->sleep_error) {
+			msleep(50);
 			ts->gesture_armed = true;
 			enable_irq(ts->spi->irq);
 			goto release;
@@ -1615,6 +1616,40 @@ static int nvt_panel_prepared(struct drm_panel_follower *follower)
 	return 0;
 }
 
+/* Lenovo enters gesture mode at the early blank notification. Once the
+ * DDIC is asleep the SPI transfer can succeed without starting scanning.
+ */
+static int nvt_panel_disabling(struct drm_panel_follower *follower)
+{
+	struct nt36532e *ts =
+		container_of(follower, struct nt36532e, panel_follower);
+
+	mutex_lock(&ts->lock);
+	if (device_may_wakeup(&ts->spi->dev)) {
+		ts->panel_ready = false;
+		nvt_stop_events(ts, true);
+	}
+	mutex_unlock(&ts->lock);
+	return 0;
+}
+
+static int nvt_panel_enabled(struct drm_panel_follower *follower)
+{
+	struct nt36532e *ts =
+		container_of(follower, struct nt36532e, panel_follower);
+
+	/* A disable/enable pair need not unprepare the panel. */
+	mutex_lock(&ts->lock);
+	if (!ts->panel_ready) {
+		ts->panel_ready = true;
+		nvt_disarm_gesture(ts);
+		if (!ts->suspended)
+			schedule_work(&ts->resume_work);
+	}
+	mutex_unlock(&ts->lock);
+	return 0;
+}
+
 static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
 {
 	struct nt36532e *ts =
@@ -1634,6 +1669,8 @@ static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
 
 static const struct drm_panel_follower_funcs nvt_panel_funcs = {
 	.panel_prepared = nvt_panel_prepared,
+	.panel_disabling = nvt_panel_disabling,
+	.panel_enabled = nvt_panel_enabled,
 	.panel_unpreparing = nvt_panel_unpreparing,
 };
 
