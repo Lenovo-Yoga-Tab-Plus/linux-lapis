@@ -96,13 +96,16 @@
 
 		/*
 		 * Stock thermal-engine case 0 (thermal-engine_cpu_0.conf /
-		 * thermal-engine_gpu_0.conf), verbatim thresholds and caps:
-		 * sensor quiet-therm, simple-sampling steps every 2 C.
+		 * thermal-engine_gpu_0.conf), thresholds and cooling range endpoints:
+		 * sensor quiet-therm, 2 C hysteresis. Linux step_wise
+		 * ramps within each range, unlike the stock userspace controller.
 		 * cpu-cluster1/2 are the two A720 policies, cpu-cluster3 is
 		 * the X4 prime; the little cluster is never capped by stock
 		 * userspace. States count down from the top frequency for
 		 * cpufreq cooling (2630400 = policy2 state 8 / policy5
-		 * state 5, etc.) and down the OPP list for the GPU
+		 * state 5, etc.). The X4 table includes the 3302400 kHz boost
+		 * entry even when disabled, so 2688000 is state 7. GPU states
+		 * count down the OPP list
 		 * (834 MHz = state 1, 720 = 3, 629 = 5, 500 = 7).
 		 */
 		quiet-therm {
@@ -157,7 +160,7 @@
 						<&cpu4 0 8>,
 						<&cpu5 0 5>,
 						<&cpu6 0 5>,
-						<&cpu7 0 6>;
+						<&cpu7 0 7>;
 				};
 
 				map1 {
@@ -168,7 +171,7 @@
 						<&cpu4 0 13>,
 						<&cpu5 0 10>,
 						<&cpu6 0 10>,
-						<&cpu7 0 13>;
+						<&cpu7 0 14>;
 				};
 
 				map2 {
@@ -179,7 +182,7 @@
 						<&cpu4 0 18>,
 						<&cpu5 0 15>,
 						<&cpu6 0 15>,
-						<&cpu7 0 18>,
+						<&cpu7 0 19>,
 						<&gpu 0 1>;
 				};
 
@@ -191,7 +194,7 @@
 						<&cpu4 0 21>,
 						<&cpu5 0 18>,
 						<&cpu6 0 18>,
-						<&cpu7 0 21>,
+						<&cpu7 0 22>,
 						<&gpu 0 3>;
 				};
 
@@ -203,7 +206,7 @@
 						<&cpu4 0 25>,
 						<&cpu5 0 22>,
 						<&cpu6 0 22>,
-						<&cpu7 0 25>,
+						<&cpu7 0 26>,
 						<&gpu 0 5>;
 				};
 
@@ -215,7 +218,7 @@
 						<&cpu4 0 25>,
 						<&cpu5 0 22>,
 						<&cpu6 0 22>,
-						<&cpu7 0 25>,
+						<&cpu7 0 26>,
 						<&gpu 0 7>;
 				};
 			};
