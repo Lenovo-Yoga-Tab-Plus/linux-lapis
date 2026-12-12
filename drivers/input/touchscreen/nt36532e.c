@@ -96,7 +96,8 @@ struct nt36532e {
 	bool pen_support, high_res, cascade;
 	bool irq_enabled;
 	bool gesture_armed, gesture_pending;
-	u64 double_taps;
+	u64 double_taps, gesture_irqs;
+	u8 gesture_reply, gesture_id;
 	u8 fw_version, event_protocol;
 	u8 last_event[NVT_POINT_DATA_LEN + 1];
 	u8 pen_hit[NVT_POINT_DATA_LEN + 1];
@@ -917,7 +918,10 @@ static bool nvt_is_double_tap(const u8 *d)
 
 static void nvt_gesture_event(struct nt36532e *ts)
 {
-	if (nvt_read_event(ts) || !nvt_is_double_tap(ts->last_event))
+	if (nvt_read_event(ts))
+		return;
+	ts->gesture_id = ts->last_event[1] >> 3;
+	if (!nvt_is_double_tap(ts->last_event))
 		return;
 
 	ts->double_taps++;
@@ -939,6 +943,7 @@ static irqreturn_t nvt_irq(int irq, void *data)
 	} else if (ts->gesture_armed) {
 		struct drm_panel *panel = ts->panel_follower.panel;
 
+		ts->gesture_irqs++;
 		/* Never access SPI while suspended or during panel reset. */
 		if (ts->suspended) {
 			ts->gesture_pending = true;
@@ -998,8 +1003,9 @@ static ssize_t gesture_stats_show(struct device *dev,
 	ssize_t len;
 
 	mutex_lock(&ts->lock);
-	len = sysfs_emit(buf, "armed=%u double_taps=%llu\n",
-			 ts->gesture_armed, ts->double_taps);
+	len = sysfs_emit(buf, "armed=%u double_taps=%llu irqs=%llu reply=%02x id=%u\n",
+			 ts->gesture_armed, ts->double_taps, ts->gesture_irqs,
+			 ts->gesture_reply, ts->gesture_id);
 	mutex_unlock(&ts->lock);
 	return len;
 }
@@ -1500,6 +1506,8 @@ static void nvt_stop_events(struct nt36532e *ts, bool allow_wake)
 		ts->sleep_error = nvt_write_addr(ts, host_cmd, NVT_CMD_GESTURE);
 		if (!ts->sleep_error) {
 			msleep(50);
+			if (nvt_read_addr(ts, host_cmd, &ts->gesture_reply))
+				ts->gesture_reply = 0xff;
 			ts->gesture_armed = true;
 			enable_irq(ts->spi->irq);
 			goto release;
