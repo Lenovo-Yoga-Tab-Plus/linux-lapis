@@ -823,7 +823,7 @@
 		/*
 		 * Stock DDR zone: 90 C passive (hyst 5) throttles all
 		 * gold CPUs (stock NO_LIMIT; states match the quiet48
-		 * caps) plus the DDR cdev, which has no mainline driver.
+		 * caps). RPMh peak votes cannot limit DDR bandwidth.
 		 */
 		ddr-thermal {
 			trips {
@@ -843,8 +843,7 @@
 						<&cpu4 0 25>,
 						<&cpu5 0 22>,
 						<&cpu6 0 22>,
-						<&cpu7 0 25>,
-						<&ddr_cdev 5 5>;
+						<&cpu7 0 25>;
 				};
 			};
 		};
@@ -871,18 +870,6 @@
 	};
 
 
-
-	/* Stock DDR bandwidth cooling device (qcom,ddr-cooling-device):
-	 * freq table from live_merged.dts, bus width 4. */
-	ddr_cdev: qcom,ddr-cdev {
-		compatible = "qcom,ddr-cooling-device";
-		#cooling-cells = <2>;
-		qcom,bus-width = <4>;
-		qcom,freq-table = <547200 768000 1555200 1708800 2092800
-				   2736000 3187200 3686400 4224000>;
-		interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
-				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
-	};
 
 	/*
 	 * Stock lenovo,sys-temp. Publishes front/back/user/hbm estimates
