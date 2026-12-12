@@ -51,6 +51,8 @@
 #define NVT_RESET_STATE_INIT 0xa0
 #define NVT_RESET_STATE_MAX 0xaf
 #define NVT_CMD_SLEEP 0x11
+#define NVT_CMD_GESTURE 0x13
+#define NVT_DOUBLE_TAP 15
 #define NVT_EXT_CMD 0x7f
 #define NVT_CMD_SUPPORT_PEN 0x7b
 /* Lenovo NT36XXX extended commands. 0x7C is the pen uplink, not the vibrator. */
@@ -92,6 +94,8 @@ struct nt36532e {
 	u32 pen_max_pressure, pen_max_tilt, pen_x_mm, pen_y_mm;
 	bool pen_support, high_res, cascade;
 	bool irq_enabled;
+	bool gesture_armed, gesture_pending;
+	u64 double_taps;
 	u8 fw_version, event_protocol;
 	u8 last_event[NVT_POINT_DATA_LEN + 1];
 	u8 pen_hit[NVT_POINT_DATA_LEN + 1];
@@ -898,14 +902,51 @@ static void nvt_process_event(struct nt36532e *ts)
 		nvt_report_pen(ts, d);
 }
 
+static bool nvt_is_double_tap(const u8 *d)
+{
+	u8 id = d[1] >> 3;
+
+	if (!nvt_point_checksum(d))
+		return false;
+	/* Extended reports carry the gesture on function page 1. */
+	if (id == 30 && d[2] == 1)
+		id = d[3];
+	return id == NVT_DOUBLE_TAP;
+}
+
+static void nvt_gesture_event(struct nt36532e *ts)
+{
+	if (nvt_read_event(ts) || !nvt_is_double_tap(ts->last_event))
+		return;
+
+	ts->double_taps++;
+	pm_wakeup_event(&ts->spi->dev, 500);
+	input_report_key(ts->input, KEY_WAKEUP, 1);
+	input_sync(ts->input);
+	input_report_key(ts->input, KEY_WAKEUP, 0);
+	input_sync(ts->input);
+}
+
 static irqreturn_t nvt_irq(int irq, void *data)
 {
 	struct nt36532e *ts = data;
 
 	mutex_lock(&ts->lock);
 	ts->irq_count++;
-	if (ts->irq_enabled)
+	if (ts->irq_enabled) {
 		nvt_process_event(ts);
+	} else if (ts->gesture_armed) {
+		struct drm_panel *panel = ts->panel_follower.panel;
+
+		/* Never access SPI while suspended or during panel reset. */
+		if (ts->suspended) {
+			ts->gesture_pending = true;
+			pm_wakeup_event(&ts->spi->dev, 500);
+		} else if (mutex_trylock(&panel->follower_lock)) {
+			nvt_gesture_event(ts);
+			mutex_unlock(&panel->follower_lock);
+		}
+	}
 	mutex_unlock(&ts->lock);
 	return IRQ_HANDLED;
 }
@@ -948,6 +989,20 @@ static ssize_t touch_stats_show(struct device *dev,
 	return len;
 }
 static DEVICE_ATTR_RO(touch_stats);
+
+static ssize_t gesture_stats_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct nt36532e *ts = dev_get_drvdata(dev);
+	ssize_t len;
+
+	mutex_lock(&ts->lock);
+	len = sysfs_emit(buf, "armed=%u double_taps=%llu\n",
+			 ts->gesture_armed, ts->double_taps);
+	mutex_unlock(&ts->lock);
+	return len;
+}
+static DEVICE_ATTR_RO(gesture_stats);
 
 static ssize_t pen_scan_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
@@ -1322,6 +1377,7 @@ static DEVICE_ATTR_RO(pen_frame);
 
 static struct attribute *nvt_attrs[] = {
 	&dev_attr_touch_stats.attr,
+	&dev_attr_gesture_stats.attr,
 	&dev_attr_pen_scan.attr,
 	&dev_attr_pen_uplink.attr,
 	&dev_attr_game_mode.attr,
@@ -1350,6 +1406,8 @@ static int nvt_input_init(struct nt36532e *ts)
 	input_set_abs_params(ts->input, ABS_MT_PRESSURE, 0, ts->max_pressure,
 			     0, 0);
 	input_set_capability(ts->input, EV_KEY, BTN_TOUCH);
+	if (drm_is_panel_follower(dev))
+		input_set_capability(ts->input, EV_KEY, KEY_WAKEUP);
 	__set_bit(INPUT_PROP_DIRECT, ts->input->propbit);
 	touchscreen_parse_properties(ts->input, true, &ts->prop);
 	ret = input_mt_init_slots(ts->input, NVT_MAX_TOUCHES,
@@ -1401,9 +1459,19 @@ static int nvt_input_init(struct nt36532e *ts)
 }
 
 /* All state and SPI access below is serialized with the IRQ by ts->lock. */
-static void nvt_stop_events(struct nt36532e *ts)
+static void nvt_disarm_gesture(struct nt36532e *ts)
 {
-	u8 cmd[2] = { NVT_EVENT_HOST_CMD, NVT_CMD_SLEEP };
+	if (!ts->gesture_armed)
+		return;
+	disable_irq_nosync(ts->spi->irq);
+	disable_irq_wake(ts->spi->irq);
+	ts->gesture_armed = false;
+	ts->gesture_pending = false;
+}
+
+static void nvt_stop_events(struct nt36532e *ts, bool allow_wake)
+{
+	const u32 host_cmd = NVT_EVENT_BUF_ADDR | NVT_EVENT_HOST_CMD;
 
 	ts->pen_wants_rate = false;
 	ts->pen_detect_pending = false;
@@ -1415,12 +1483,23 @@ static void nvt_stop_events(struct nt36532e *ts)
 	ts->irq_enabled = false;
 	ts->pen_vibrator = -1;
 	ts->stops++;
-	ts->sleep_error = nvt_set_page(ts, NVT_EVENT_BUF_ADDR);
-	if (!ts->sleep_error)
-		ts->sleep_error = nvt_spi_write(ts, cmd, sizeof(cmd));
+	if (allow_wake && ts->panel_follower.panel && device_may_wakeup(&ts->spi->dev) &&
+	    !enable_irq_wake(ts->spi->irq)) {
+		ts->sleep_error = nvt_write_addr(ts, host_cmd, NVT_CMD_GESTURE);
+		if (!ts->sleep_error) {
+			ts->gesture_armed = true;
+			enable_irq(ts->spi->irq);
+			goto release;
+		}
+		disable_irq_wake(ts->spi->irq);
+		dev_warn(&ts->spi->dev, "gesture command failed: %d\n",
+			 ts->sleep_error);
+	}
+	ts->sleep_error = nvt_write_addr(ts, host_cmd, NVT_CMD_SLEEP);
 	if (ts->sleep_error)
 		dev_warn(&ts->spi->dev, "sleep command failed: %d\n",
 			 ts->sleep_error);
+release:
 	input_mt_sync_frame(ts->input);
 	input_sync(ts->input);
 	nvt_pen_release(ts);
@@ -1529,6 +1608,7 @@ static int nvt_panel_prepared(struct drm_panel_follower *follower)
 
 	mutex_lock(&ts->lock);
 	ts->panel_ready = true;
+	nvt_disarm_gesture(ts);
 	if (!ts->suspended)
 		schedule_work(&ts->resume_work);
 	mutex_unlock(&ts->lock);
@@ -1542,7 +1622,9 @@ static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
 
 	mutex_lock(&ts->lock);
 	ts->panel_ready = false;
-	nvt_stop_events(ts);
+	nvt_stop_events(ts, true);
+	if (ts->gesture_armed && !nt36532_touch_wake_power(follower->panel, true))
+		nvt_disarm_gesture(ts);
 	mutex_unlock(&ts->lock);
 	cancel_delayed_work_sync(&ts->pen_detect_work);
 	cancel_work_sync(&ts->resume_work);
@@ -1555,17 +1637,35 @@ static const struct drm_panel_follower_funcs nvt_panel_funcs = {
 	.panel_unpreparing = nvt_panel_unpreparing,
 };
 
-static void nvt_quiesce(void *data)
+static void nvt_quiesce(struct nt36532e *ts, bool allow_wake)
 {
-	struct nt36532e *ts = data;
-
 	mutex_lock(&ts->lock);
 	ts->suspended = true;
-	nvt_stop_events(ts);
+	if (!device_may_wakeup(&ts->spi->dev))
+		nvt_disarm_gesture(ts);
+	nvt_stop_events(ts, allow_wake);
 	mutex_unlock(&ts->lock);
 	cancel_delayed_work_sync(&ts->pen_detect_work);
 	cancel_work_sync(&ts->resume_work);
 	cancel_work_sync(&ts->pen_rate_work);
+}
+
+static void nvt_shutdown_events(void *data)
+{
+	struct nt36532e *ts = data;
+	struct drm_panel *panel = ts->panel_follower.panel;
+
+	/* Run before devm detaches the follower, including when already blank. */
+	if (panel) {
+		device_init_wakeup(&ts->spi->dev, false);
+		mutex_lock(&panel->follower_lock);
+		mutex_lock(&ts->lock);
+		nvt_disarm_gesture(ts);
+		nt36532_touch_wake_power(panel, false);
+		mutex_unlock(&ts->lock);
+		mutex_unlock(&panel->follower_lock);
+	}
+	nvt_quiesce(ts, false);
 }
 
 static void nvt_release_firmware(void *data)
@@ -1684,10 +1784,6 @@ static int nt36532e_probe(struct spi_device *spi)
 					dev_name(&spi->dev), ts);
 	if (ret)
 		return dev_err_probe(&spi->dev, ret, "request touch IRQ\n");
-	/* Unregister the follower and drain work before devm frees IRQ/input/fw. */
-	ret = devm_add_action_or_reset(&spi->dev, nvt_quiesce, ts);
-	if (ret)
-		return ret;
 	if (drm_is_panel_follower(&spi->dev)) {
 		ts->panel_follower.funcs = &nvt_panel_funcs;
 		ret = devm_drm_panel_add_follower(&spi->dev,
@@ -1695,17 +1791,19 @@ static int nt36532e_probe(struct spi_device *spi)
 		if (ret)
 			return dev_err_probe(&spi->dev, ret,
 					     "register panel follower\n");
+		/* Expose power/wakeup but keep normal rail-off sleep by default. */
+		device_set_wakeup_capable(&spi->dev, true);
 		dev_info(&spi->dev, "touch power follows panel preparation\n");
 	} else {
 		ts->panel_ready = true;
 		schedule_work(&ts->resume_work);
 	}
-	return 0;
+	return devm_add_action_or_reset(&spi->dev, nvt_shutdown_events, ts);
 }
 
 static int nt36532e_suspend(struct device *dev)
 {
-	nvt_quiesce(dev_get_drvdata(dev));
+	nvt_quiesce(dev_get_drvdata(dev), true);
 	return 0;
 }
 static int nt36532e_resume(struct device *dev)
@@ -1714,8 +1812,16 @@ static int nt36532e_resume(struct device *dev)
 
 	mutex_lock(&ts->lock);
 	ts->suspended = false;
-	if (ts->panel_ready)
+	if (ts->panel_ready) {
+		nvt_disarm_gesture(ts);
 		schedule_work(&ts->resume_work);
+	} else if (ts->gesture_pending) {
+		ts->gesture_pending = false;
+		if (mutex_trylock(&ts->panel_follower.panel->follower_lock)) {
+			nvt_gesture_event(ts);
+			mutex_unlock(&ts->panel_follower.panel->follower_lock);
+		}
+	}
 	mutex_unlock(&ts->lock);
 	return 0;
 }
