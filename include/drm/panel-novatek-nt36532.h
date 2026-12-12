@@ -15,6 +15,7 @@ typedef int nt36532_write_set_fn(struct mipi_dsi_device *dsi,
 				const u8 (*regs)[2], unsigned int count, bool lp);
 
 #if IS_REACHABLE(CONFIG_DRM_PANEL_NOVATEK_NT36532)
+bool nt36532_touch_wake_power(struct drm_panel *panel, bool hold);
 void nt36532_connector_init(struct drm_panel *panel,
 			    struct drm_connector *connector);
 void nt36532_pen_set_present(struct drm_panel *panel, bool present);
@@ -30,6 +31,11 @@ const struct drm_display_mode *
 nt36532_link_mode(struct drm_panel *panel,
 		  const struct drm_display_mode *requested);
 #else
+static inline bool nt36532_touch_wake_power(struct drm_panel *panel, bool hold)
+{
+	return false;
+}
+
 static inline void nt36532_connector_init(struct drm_panel *panel,
 					  struct drm_connector *connector)
 {

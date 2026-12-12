@@ -65,6 +65,7 @@ struct nt36532 {
 	struct regulator_bulk_data *supplies;
 	struct mutex lock;
 	bool prepared;
+	bool touch_wake_power;
 	bool enabled;
 	/* Mode last programmed into the DDIC. -1 until the first init. */
 	int programmed_index;
@@ -302,6 +303,38 @@ static void nt36532_cabc_remove(void *data)
 		nt36532_cabc_ctx = NULL;
 }
 
+static void nt36532_power_off(struct nt36532 *ctx)
+{
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	regulator_bulk_disable(ctx->panel_info->num_supplies, ctx->supplies);
+	/* ENN, 5 ms, ENP, 5 ms, after reset is asserted and the rails are off. */
+	ktz8866_bias_disable();
+}
+
+/* The panel follower lock serializes requests with prepare and unprepare.
+ * The digitizer shares the Lapis panel's rails and loses firmware on reset.
+ */
+bool nt36532_touch_wake_power(struct drm_panel *panel, bool hold)
+{
+	struct nt36532 *ctx;
+
+	if (!panel || panel->funcs != &nt36532_panel_funcs)
+		return false;
+
+	lockdep_assert_held(&panel->follower_lock);
+	ctx = to_nt36532(panel);
+	if (ctx->panel_info->supplies != lapis_supplies)
+		return false;
+
+	if (hold && (!ctx->prepared || ctx->force_reset))
+		return false;
+	if (!hold && ctx->touch_wake_power && !ctx->prepared)
+		nt36532_power_off(ctx);
+	ctx->touch_wake_power = hold;
+	return true;
+}
+EXPORT_SYMBOL_GPL(nt36532_touch_wake_power);
+
 static int nt36532_prepare(struct drm_panel *panel)
 {
 	struct nt36532 *ctx = to_nt36532(panel);
@@ -309,6 +342,11 @@ static int nt36532_prepare(struct drm_panel *panel)
 	int ret;
 
 	ctx->force_reset = false;
+	/* Reuse the existing regulator votes exactly once. */
+	if (ctx->touch_wake_power) {
+		ctx->touch_wake_power = false;
+		goto powered;
+	}
 
 	/*
 	 * Probe leaves reset released, and the first init (the boot
@@ -333,6 +371,7 @@ static int nt36532_prepare(struct drm_panel *panel)
 	 */
 	ktz8866_bias_enable();
 
+powered:
 	ret = backlight_disable(ctx->backlight);
 	if (ret) {
 		ktz8866_bias_disable();
@@ -516,10 +555,8 @@ static int nt36532_unprepare(struct drm_panel *panel)
 	mutex_unlock(&ctx->lock);
 	cancel_delayed_work(&ctx->pen_work);
 
-	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-	regulator_bulk_disable(ctx->panel_info->num_supplies, ctx->supplies);
-	/* ENN, 5 ms, ENP, 5 ms, after reset is asserted and the rails are off. */
-	ktz8866_bias_disable();
+	if (!ctx->touch_wake_power)
+		nt36532_power_off(ctx);
 
 	return 0;
 }
@@ -2170,6 +2207,9 @@ static void nt36532_remove(struct mipi_dsi_device *dsi)
 
 	drm_panel_disable(&ctx->panel);
 	drm_panel_unprepare(&ctx->panel);
+	mutex_lock(&ctx->panel.follower_lock);
+	nt36532_touch_wake_power(&ctx->panel, false);
+	mutex_unlock(&ctx->panel.follower_lock);
 }
 
 static const struct panel_info csot_panel_info = {
