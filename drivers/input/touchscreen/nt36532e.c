@@ -925,6 +925,7 @@ static void nvt_gesture_event(struct nt36532e *ts)
 		return;
 
 	ts->double_taps++;
+	sysfs_notify(&ts->spi->dev.kobj, NULL, "gesture_stats");
 	pm_wakeup_event(&ts->spi->dev, 500);
 	input_report_key(ts->input, KEY_WAKEUP, 1);
 	input_sync(ts->input);
