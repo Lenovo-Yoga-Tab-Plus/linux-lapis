@@ -50,6 +50,14 @@
 	 */
 	region_country = "ROW";
 
+	/* Read the same millidegree IIO channel on the GPU's own timer. */
+	quiet_gpu: thermal-sensor {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmk8550_vadc ADC5_GEN3_AMUX2_GPIO_100K_PU(1)>;
+		io-channel-names = "sensor-channel";
+	};
+
 	/*
 	 * Board NTC thermistors from the stock tree (channel numbers match
 	 * live_merged.dts). quiet-therm drives CPU/GPU cooling (stock
@@ -96,9 +104,9 @@
 
 		/*
 		 * Stock thermal-engine case 0 (thermal-engine_cpu_0.conf /
-		 * thermal-engine_gpu_0.conf), thresholds and cooling range endpoints:
-		 * sensor quiet-therm, 2 C hysteresis. Linux step_wise
-		 * ramps within each range, unlike the stock userspace controller.
+		 * thermal-engine_gpu_0.conf), temperature and frequency limits:
+		 * sensor quiet-therm, 2 C hysteresis. Equal cooling bounds keep
+		 * step_wise at the specified cap until the trip clears.
 		 * cpu-cluster1/2 are the two A720 policies, cpu-cluster3 is
 		 * the X4 prime; the little cluster is never capped by stock
 		 * userspace. States count down from the top frequency for
@@ -109,7 +117,7 @@
 		 * (834 MHz = state 1, 720 = 3, 629 = 5, 500 = 7).
 		 */
 		quiet-therm {
-			polling-delay-passive = <250>;
+			polling-delay-passive = <1000>;
 			polling-delay = <1000>;
 			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX2_GPIO_100K_PU(1)>;
 
@@ -143,8 +151,91 @@
 					hysteresis = <2000>;
 					type = "passive";
 				};
+			};
 
-				quiet50: trip5 {
+			cooling-maps {
+				map0 {
+					trip = <&quiet40>;
+					cooling-device =
+						<&cpu2 8 8>,
+						<&cpu3 8 8>,
+						<&cpu4 8 8>,
+						<&cpu5 5 5>,
+						<&cpu6 5 5>,
+						<&cpu7 7 7>;
+				};
+
+				map1 {
+					trip = <&quiet42>;
+					cooling-device =
+						<&cpu2 13 13>,
+						<&cpu3 13 13>,
+						<&cpu4 13 13>,
+						<&cpu5 10 10>,
+						<&cpu6 10 10>,
+						<&cpu7 14 14>;
+				};
+
+				map2 {
+					trip = <&quiet44>;
+					cooling-device =
+						<&cpu2 18 18>,
+						<&cpu3 18 18>,
+						<&cpu4 18 18>,
+						<&cpu5 15 15>,
+						<&cpu6 15 15>,
+						<&cpu7 19 19>;
+				};
+
+				map3 {
+					trip = <&quiet46>;
+					cooling-device =
+						<&cpu2 21 21>,
+						<&cpu3 21 21>,
+						<&cpu4 21 21>,
+						<&cpu5 18 18>,
+						<&cpu6 18 18>,
+						<&cpu7 22 22>;
+				};
+
+				map4 {
+					trip = <&quiet48>;
+					cooling-device =
+						<&cpu2 25 25>,
+						<&cpu3 25 25>,
+						<&cpu4 25 25>,
+						<&cpu5 22 22>,
+						<&cpu6 22 22>,
+						<&cpu7 26 26>;
+				};
+			};
+		};
+
+		quiet-gpu-therm {
+			polling-delay-passive = <2000>;
+			polling-delay = <2000>;
+			thermal-sensors = <&quiet_gpu>;
+
+			trips {
+				quiet_gpu44: trip0 {
+					temperature = <44000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				quiet_gpu46: trip1 {
+					temperature = <46000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				quiet_gpu48: trip2 {
+					temperature = <48000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				quiet_gpu50: trip3 {
 					temperature = <50000>;
 					hysteresis = <2000>;
 					type = "passive";
@@ -153,73 +244,23 @@
 
 			cooling-maps {
 				map0 {
-					trip = <&quiet40>;
-					cooling-device =
-						<&cpu2 0 8>,
-						<&cpu3 0 8>,
-						<&cpu4 0 8>,
-						<&cpu5 0 5>,
-						<&cpu6 0 5>,
-						<&cpu7 0 7>;
+					trip = <&quiet_gpu44>;
+					cooling-device = <&gpu 1 1>;
 				};
 
 				map1 {
-					trip = <&quiet42>;
-					cooling-device =
-						<&cpu2 0 13>,
-						<&cpu3 0 13>,
-						<&cpu4 0 13>,
-						<&cpu5 0 10>,
-						<&cpu6 0 10>,
-						<&cpu7 0 14>;
+					trip = <&quiet_gpu46>;
+					cooling-device = <&gpu 3 3>;
 				};
 
 				map2 {
-					trip = <&quiet44>;
-					cooling-device =
-						<&cpu2 0 18>,
-						<&cpu3 0 18>,
-						<&cpu4 0 18>,
-						<&cpu5 0 15>,
-						<&cpu6 0 15>,
-						<&cpu7 0 19>,
-						<&gpu 0 1>;
+					trip = <&quiet_gpu48>;
+					cooling-device = <&gpu 5 5>;
 				};
 
 				map3 {
-					trip = <&quiet46>;
-					cooling-device =
-						<&cpu2 0 21>,
-						<&cpu3 0 21>,
-						<&cpu4 0 21>,
-						<&cpu5 0 18>,
-						<&cpu6 0 18>,
-						<&cpu7 0 22>,
-						<&gpu 0 3>;
-				};
-
-				map4 {
-					trip = <&quiet48>;
-					cooling-device =
-						<&cpu2 0 25>,
-						<&cpu3 0 25>,
-						<&cpu4 0 25>,
-						<&cpu5 0 22>,
-						<&cpu6 0 22>,
-						<&cpu7 0 26>,
-						<&gpu 0 5>;
-				};
-
-				map5 {
-					trip = <&quiet50>;
-					cooling-device =
-						<&cpu2 0 25>,
-						<&cpu3 0 25>,
-						<&cpu4 0 25>,
-						<&cpu5 0 22>,
-						<&cpu6 0 22>,
-						<&cpu7 0 26>,
-						<&gpu 0 7>;
+					trip = <&quiet_gpu50>;
+					cooling-device = <&gpu 7 7>;
 				};
 			};
 		};
