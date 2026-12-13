@@ -158,10 +158,7 @@
 					trip = <&quiet40>;
 					cooling-device =
 						<&cpu2 8 8>,
-						<&cpu3 8 8>,
-						<&cpu4 8 8>,
 						<&cpu5 5 5>,
-						<&cpu6 5 5>,
 						<&cpu7 7 7>;
 				};
 
@@ -169,10 +166,7 @@
 					trip = <&quiet42>;
 					cooling-device =
 						<&cpu2 13 13>,
-						<&cpu3 13 13>,
-						<&cpu4 13 13>,
 						<&cpu5 10 10>,
-						<&cpu6 10 10>,
 						<&cpu7 14 14>;
 				};
 
@@ -180,10 +174,7 @@
 					trip = <&quiet44>;
 					cooling-device =
 						<&cpu2 18 18>,
-						<&cpu3 18 18>,
-						<&cpu4 18 18>,
 						<&cpu5 15 15>,
-						<&cpu6 15 15>,
 						<&cpu7 19 19>;
 				};
 
@@ -191,10 +182,7 @@
 					trip = <&quiet46>;
 					cooling-device =
 						<&cpu2 21 21>,
-						<&cpu3 21 21>,
-						<&cpu4 21 21>,
 						<&cpu5 18 18>,
-						<&cpu6 18 18>,
 						<&cpu7 22 22>;
 				};
 
@@ -202,10 +190,7 @@
 					trip = <&quiet48>;
 					cooling-device =
 						<&cpu2 25 25>,
-						<&cpu3 25 25>,
-						<&cpu4 25 25>,
 						<&cpu5 22 22>,
-						<&cpu6 22 22>,
 						<&cpu7 26 26>;
 				};
 			};
@@ -461,12 +446,12 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu1_passive>;
-					cooling-device = <&cpu1 0 6>;
+					cooling-device = <&cpu0 0 6>;
 				};
 
 				map1 {
 					trip = <&cpu1_passive1>;
-					cooling-device = <&cpu1 0 6>;
+					cooling-device = <&cpu0 0 6>;
 				};
 			};
 		};
@@ -521,12 +506,12 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu3_passive>;
-					cooling-device = <&cpu3 0 14>;
+					cooling-device = <&cpu2 0 14>;
 				};
 
 				map1 {
 					trip = <&cpu3_passive1>;
-					cooling-device = <&cpu3 0 14>;
+					cooling-device = <&cpu2 0 14>;
 				};
 			};
 		};
@@ -551,12 +536,12 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu4_passive>;
-					cooling-device = <&cpu4 0 14>;
+					cooling-device = <&cpu2 0 14>;
 				};
 
 				map1 {
 					trip = <&cpu4_passive1>;
-					cooling-device = <&cpu4 0 14>;
+					cooling-device = <&cpu2 0 14>;
 				};
 			};
 		};
@@ -611,12 +596,12 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu6_passive>;
-					cooling-device = <&cpu6 0 16>;
+					cooling-device = <&cpu5 0 12>;
 				};
 
 				map1 {
 					trip = <&cpu6_passive1>;
-					cooling-device = <&cpu6 0 16>;
+					cooling-device = <&cpu5 0 12>;
 				};
 			};
 		};
@@ -658,6 +643,8 @@
 		 * trip stays as the final stop.
 		 */
 		cpu2-bottom-thermal {
+			polling-delay-passive = <10>;
+
 			trips {
 				cpu2b_passive: trip-point2 {
 					temperature = <108000>;
@@ -686,6 +673,8 @@
 		};
 
 		cpu3-bottom-thermal {
+			polling-delay-passive = <10>;
+
 			trips {
 				cpu3b_passive: trip-point2 {
 					temperature = <108000>;
@@ -703,17 +692,19 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu3b_passive>;
-					cooling-device = <&cpu3 0 14>;
+					cooling-device = <&cpu2 0 14>;
 				};
 
 				map1 {
 					trip = <&cpu3b_passive1>;
-					cooling-device = <&cpu3 0 14>;
+					cooling-device = <&cpu2 0 14>;
 				};
 			};
 		};
 
 		cpu4-bottom-thermal {
+			polling-delay-passive = <10>;
+
 			trips {
 				cpu4b_passive: trip-point2 {
 					temperature = <108000>;
@@ -731,17 +722,19 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu4b_passive>;
-					cooling-device = <&cpu4 0 14>;
+					cooling-device = <&cpu2 0 14>;
 				};
 
 				map1 {
 					trip = <&cpu4b_passive1>;
-					cooling-device = <&cpu4 0 14>;
+					cooling-device = <&cpu2 0 14>;
 				};
 			};
 		};
 
 		cpu5-bottom-thermal {
+			polling-delay-passive = <10>;
+
 			trips {
 				cpu5b_passive: trip-point2 {
 					temperature = <108000>;
@@ -770,6 +763,8 @@
 		};
 
 		cpu6-bottom-thermal {
+			polling-delay-passive = <10>;
+
 			trips {
 				cpu6b_passive: trip-point2 {
 					temperature = <108000>;
@@ -787,17 +782,19 @@
 			cooling-maps {
 				map0 {
 					trip = <&cpu6b_passive>;
-					cooling-device = <&cpu6 0 16>;
+					cooling-device = <&cpu5 0 12>;
 				};
 
 				map1 {
 					trip = <&cpu6b_passive1>;
-					cooling-device = <&cpu6 0 16>;
+					cooling-device = <&cpu5 0 12>;
 				};
 			};
 		};
 
 		cpu7-middle-thermal {
+			polling-delay-passive = <10>;
+
 			trips {
 				cpu7m_mon: trip-point2 {
 					temperature = <100000>;
@@ -837,6 +834,8 @@
 		};
 
 		cpu7-bottom-thermal {
+			polling-delay-passive = <10>;
+
 			trips {
 				cpu7b_passive: trip-point2 {
 					temperature = <108000>;
@@ -870,6 +869,8 @@
 		 * caps). RPMh peak votes cannot limit DDR bandwidth.
 		 */
 		ddr-thermal {
+			polling-delay-passive = <10>;
+
 			trips {
 				ddr90: trip-point2 {
 					temperature = <90000>;
@@ -883,11 +884,8 @@
 					trip = <&ddr90>;
 					cooling-device =
 						<&cpu2 0 25>,
-						<&cpu3 0 25>,
-						<&cpu4 0 25>,
 						<&cpu5 0 22>,
-						<&cpu6 0 22>,
-						<&cpu7 0 25>;
+						<&cpu7 0 26>;
 				};
 			};
 		};
@@ -1750,6 +1748,12 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
+		/*
+		 * Stock qcom,limits-dcvs holds L1I_AO (880 mV) and L3I_AO
+		 * (1200 mV) enabled continuously for hardware LMh current
+		 * sensing (isens_vref_0p8 / isens_vref_1p8). Keep both rails
+		 * always-on so LMh stays powered when display/USB/PCIe idle.
+		 */
 		vreg_l1i_0p88: ldo1 {
 			regulator-name = "vreg_l1i_0p88";
 			regulator-min-microvolt = <880000>;
@@ -1758,6 +1762,7 @@
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 
 		vreg_l2i_0p88: ldo2 {
@@ -1778,6 +1783,7 @@
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
 						   RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
 		};
 	};
 };
