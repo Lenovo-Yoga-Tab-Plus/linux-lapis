@@ -1583,21 +1583,35 @@ static void dpu_crtc_hdr_gamma_release(struct drm_device *dev, void *data)
 	dpu_crtc->user_gamma = NULL;
 }
 
-static bool dpu_crtc_output_is_pq(struct drm_crtc *crtc,
-				  struct drm_crtc_state *crtc_state)
+static int dpu_crtc_output_is_pq(struct drm_crtc *crtc,
+				 struct drm_crtc_state *crtc_state,
+				 bool *is_pq)
 {
 	struct drm_connector_list_iter conn_iter;
 	struct drm_connector *conn;
 	bool pq = false;
+	int ret = 0;
+
+	*is_pq = false;
+	if (!crtc_state->connector_mask)
+		return 0;
 
 	drm_connector_list_iter_begin(crtc->dev, &conn_iter);
 	drm_for_each_connector_iter(conn, &conn_iter) {
 		const struct drm_connector_state *st;
 		const struct hdr_output_metadata *meta;
 
+		if (!(crtc_state->connector_mask & drm_connector_mask(conn)))
+			continue;
+
 		st = drm_atomic_get_new_connector_state(crtc_state->state, conn);
-		if (!st)
+		if (!st) {
+			ret = drm_modeset_lock(&crtc->dev->mode_config.connection_mutex,
+					       crtc_state->state->acquire_ctx);
+			if (ret)
+				break;
 			st = conn->state;
+		}
 		if (!st || st->crtc != crtc)
 			continue;
 		if (!st->hdr_output_metadata ||
@@ -1605,14 +1619,19 @@ static bool dpu_crtc_output_is_pq(struct drm_crtc *crtc,
 			continue;
 
 		meta = st->hdr_output_metadata->data;
-		if (meta->hdmi_metadata_type1.eotf == HDMI_EOTF_SMPTE_ST2084) {
+		if (meta->metadata_type == HDMI_STATIC_METADATA_TYPE1 &&
+		    meta->hdmi_metadata_type1.eotf == HDMI_EOTF_SMPTE_ST2084) {
 			pq = true;
 			break;
 		}
 	}
 	drm_connector_list_iter_end(&conn_iter);
 
-	return pq;
+	if (ret)
+		return ret;
+
+	*is_pq = pq;
+	return 0;
 }
 
 /*
@@ -1725,7 +1744,9 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
 
-	cstate->hdr_pq = dpu_crtc_output_is_pq(crtc, crtc_state);
+	rc = dpu_crtc_output_is_pq(crtc, crtc_state, &cstate->hdr_pq);
+	if (rc)
+		return rc;
 	if (cstate->hdr_pq != old_cstate->hdr_pq)
 		crtc_state->color_mgmt_changed = true;
 

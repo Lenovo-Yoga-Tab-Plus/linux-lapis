@@ -514,7 +514,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&pen->lock);
 	return count;
 }
-static DEVICE_ATTR_RO(status);
+static DEVICE_ATTR(status, 0400, status_show, NULL);
 
 static struct attribute *pen_attrs[] = {
 	&dev_attr_status.attr,

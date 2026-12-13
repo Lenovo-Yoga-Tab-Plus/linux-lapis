@@ -220,6 +220,7 @@ struct qseecom_tee {
 	struct qcom_tzmem_pool *mempool;
 	struct qseecom_tee_supp supp;
 	struct mutex apps_lock;
+	struct mutex stage_lock;
 	u32 next_app_gen;
 	struct list_head apps;
 	u64 ta_bridge;
@@ -564,7 +565,8 @@ static int qseecom_tee_session_add(struct qseecom_tee_context *ctxdata,
 
 /* Applications this driver loaded, since TZ will not look them up by name. */
 /*
- * Is the application a session was opened against still the same one?
+ * Resolve an application session by (app_id, gen) and take a reference to keep
+ * it loaded across an in-flight command.
  *
  * TZ hands out application ids as small integers and reuses them, so an id on
  * its own does not identify anything for longer than the application lives.
@@ -573,7 +575,7 @@ static int qseecom_tee_session_add(struct qseecom_tee_context *ctxdata,
  * application the boot chain loaded, which this driver cannot unload and which
  * therefore cannot be replaced underneath it.
  */
-static bool qseecom_tee_app_current(struct qseecom_tee *qtee, u32 app_id,
+static bool qseecom_tee_app_get_gen(struct qseecom_tee *qtee, u32 app_id,
 				    u32 gen)
 {
 	struct qseecom_tee_app *app;
@@ -583,9 +585,14 @@ static bool qseecom_tee_app_current(struct qseecom_tee *qtee, u32 app_id,
 
 	guard(mutex)(&qtee->apps_lock);
 
-	list_for_each_entry(app, &qtee->apps, node)
-		if (app->app_id == app_id)
-			return app->gen == gen;
+	list_for_each_entry(app, &qtee->apps, node) {
+		if (app->app_id == app_id) {
+			if (app->gen != gen)
+				return false;
+			app->users++;
+			return true;
+		}
+	}
 
 	return false;
 }
@@ -664,7 +671,7 @@ static bool qseecom_tee_uuid_is_null(const u8 *uuid)
 static int qseecom_tee_get_app_name(struct tee_param *param, char *name,
 				    size_t name_len)
 {
-	size_t size;
+	size_t size, len;
 	void *va;
 
 	if ((param->attr & TEE_IOCTL_PARAM_ATTR_TYPE_MASK) !=
@@ -682,17 +689,23 @@ static int qseecom_tee_get_app_name(struct tee_param *param, char *name,
 	if (IS_ERR(va))
 		return PTR_ERR(va);
 
-	if (strnlen(va, size) == size)
-		return -EINVAL;	/* not NUL-terminated within the memref */
+	/*
+	 * Snapshot from userspace-writable shared memory once before validating
+	 * so a racing thread cannot clear the NUL terminator or inject path
+	 * separators between validation and request_firmware().
+	 */
+	memcpy(name, va, size);
+
+	len = strnlen(name, size);
+	if (!len || len == size)
+		return -EINVAL;	/* empty or not NUL-terminated within memref */
 
 	/*
 	 * The name becomes part of a firmware path, so it must name a file and
 	 * not a route out of the firmware directory.
 	 */
-	if (strchr(va, '/') || !strcmp(va, ".") || !strcmp(va, ".."))
+	if (strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
 		return -EINVAL;
-
-	strscpy(name, va, name_len);
 
 	return 0;
 }
@@ -914,29 +927,28 @@ static int qseecom_tee_invoke_func(struct tee_context *ctx,
 		return -EINVAL;
 
 	/*
-	 * The application this session names may have been unloaded since,
-	 * and TZ reuses application ids. Without this the command would be
-	 * delivered to whatever now holds the id -- an unprivileged client's
-	 * request arriving at a trusted application it never opened.
+	 * Hold a reference to the application across the entire invoke so a
+	 * concurrent close_session cannot drop the last user, unload the TA,
+	 * and let TZ reuse app_id before qcom_scm_qseecom_app_send() runs.
 	 */
-	if (!qseecom_tee_app_current(ctxdata->qtee, app_id, app_gen))
+	if (!qseecom_tee_app_get_gen(ctxdata->qtee, app_id, app_gen))
 		return -ENOENT;
 
 	ret = qseecom_tee_memref(&param[0], TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INPUT,
 				 &req, &req_size);
 	if (ret)
-		return ret;
+		goto out_put_app;
 
 	ret = qseecom_tee_memref(&param[1], TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_OUTPUT,
 				 &rsp, &rsp_size);
 	if (ret)
-		return ret;
+		goto out_put_app;
 
 	for (i = 2; i < arg->num_params; i += 2) {
 		ret = qseecom_tee_check_patch(&param[i], &param[i + 1],
 					      req_size);
 		if (ret)
-			return ret;
+			goto out_put_app;
 	}
 
 	{
@@ -965,20 +977,25 @@ static int qseecom_tee_invoke_func(struct tee_context *ctx,
 		 * staging buffer is sized from, and a wrapped total would size
 		 * it far too small for the copies that follow.
 		 */
-		if (need < req_size || need > QSEECOM_TEE_MAX_XFER)
-			return -EINVAL;
+		if (need < req_size || need > QSEECOM_TEE_MAX_XFER) {
+			ret = -EINVAL;
+			goto out_put_app;
+		}
 
 		bc.initial_size = PAGE_ALIGN(need) + PAGE_SIZE;
 		bc.max_size = bc.initial_size;
 
 		bp = qcom_tzmem_pool_new(&bc);
-		if (IS_ERR(bp))
-			return PTR_ERR(bp);
+		if (IS_ERR(bp)) {
+			ret = PTR_ERR(bp);
+			goto out_put_app;
+		}
 
 		b = qcom_tzmem_alloc(bp, bc.initial_size, GFP_KERNEL);
 		if (!b) {
 			qcom_tzmem_pool_free(bp);
-			return -ENOMEM;
+			ret = -ENOMEM;
+			goto out_put_app;
 		}
 
 		memset(b, 0, bc.initial_size);
@@ -1059,7 +1076,7 @@ out_free:
 		qcom_tzmem_pool_free(bp);
 
 		if (ret)
-			return ret;
+			goto out_put_app;
 	}
 
 	/*
@@ -1069,7 +1086,9 @@ out_free:
 	arg->ret = 0;
 	arg->ret_origin = 0;
 
-	return 0;
+out_put_app:
+	qseecom_tee_app_put(ctxdata->qtee, app_id, app_gen);
+	return ret;
 }
 
 /*
@@ -1666,16 +1685,17 @@ out_dma_free:
 		goto out_release;
 	}
 
+	mutex_lock(&qtee->stage_lock);
 	if (qseecom_stage_from_ta_heap) {
 		if (!qtee->ta_virt || !qtee->ta_bridge_valid) {
 			dev_err(qtee->dev, "no TA heap to stage '%s'\n",
 				app_name);
 			ret = -ENODEV;
-			goto out_release;
+			goto out_stage_unlock;
 		}
 		if (img_len > qtee->ta_size) {
 			ret = -EFBIG;
-			goto out_release;
+			goto out_stage_unlock;
 		}
 		img_phys = qtee->ta_phys;
 		aligned = qtee->ta_virt;
@@ -1686,11 +1706,11 @@ out_dma_free:
 				"no qseecom working heap to stage '%s'\n",
 				app_name);
 			ret = -ENODEV;
-			goto out_release;
+			goto out_stage_unlock;
 		}
 		if (img_len > qtee->stage_size) {
 			ret = -EFBIG;
-			goto out_release;
+			goto out_stage_unlock;
 		}
 		img_phys = qtee->stage_phys;
 		aligned = qtee->stage_virt;
@@ -1710,11 +1730,17 @@ out_dma_free:
 		len = img_len;
 	}
 
-	if (len < 0)
+	if (len < 0) {
 		ret = len;
-	else
+	} else {
+		/* Staging heaps are mapped MEMREMAP_WC; drain write-combine buffers before SMC. */
+		wmb();
 		ret = qcom_scm_qseecom_app_load(img_phys, mdt_len, img_len,
 						&app_id);
+	}
+
+out_stage_unlock:
+	mutex_unlock(&qtee->stage_lock);
 
 out_release:
 	release_firmware(fw);
@@ -1775,7 +1801,7 @@ static int qseecom_tee_supp_open_session(struct tee_context *ctx,
 	struct qseecom_tee_context *ctxdata = ctx->data;
 	struct qseecom_tee *qtee = ctxdata->qtee;
 	struct qseecom_tee_listener *listener;
-	struct tee_shm *shm;
+	struct tee_shm *shm, *shm_ref;
 	void *va;
 	u32 id;
 	int ret;
@@ -1823,9 +1849,10 @@ static int qseecom_tee_supp_open_session(struct tee_context *ctx,
 		return -ENOMEM;
 
 	/* Held until the listener is withdrawn, so TZ's buffer cannot vanish. */
-	if (!tee_shm_get_from_id(ctx, tee_shm_get_id(shm))) {
+	shm_ref = tee_shm_get_from_id(ctx, tee_shm_get_id(shm));
+	if (IS_ERR(shm_ref)) {
 		kfree(listener);
-		return -EINVAL;
+		return PTR_ERR(shm_ref);
 	}
 
 	listener->len = param[1].u.memref.size;
@@ -1840,12 +1867,13 @@ static int qseecom_tee_supp_open_session(struct tee_context *ctx,
 	listener->buf = qcom_tzmem_alloc(qtee->mempool, listener->len,
 					 GFP_KERNEL);
 	if (!listener->buf) {
+		tee_shm_put(shm_ref);
 		kfree(listener);
 		return -ENOMEM;
 	}
 
 	listener->qtee = qtee;
-	listener->shm = shm;
+	listener->shm = shm_ref;
 	listener->scm.id = id;
 	listener->scm.sb = listener->buf;
 	listener->scm.sb_len = listener->len;
@@ -1854,7 +1882,7 @@ static int qseecom_tee_supp_open_session(struct tee_context *ctx,
 	ret = qcom_scm_qseecom_listener_register(&listener->scm);
 	if (ret) {
 		qcom_tzmem_free(listener->buf);
-		tee_shm_put(shm);
+		tee_shm_put(shm_ref);
 		kfree(listener);
 		return ret;
 	}
@@ -2221,6 +2249,10 @@ static int qseecom_tee_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = devm_mutex_init(dev, &qtee->apps_lock);
+	if (ret)
+		return ret;
+
+	ret = devm_mutex_init(dev, &qtee->stage_lock);
 	if (ret)
 		return ret;
 

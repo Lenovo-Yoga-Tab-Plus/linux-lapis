@@ -317,6 +317,7 @@ static void nt36532_power_off(struct nt36532 *ctx)
 bool nt36532_touch_wake_power(struct drm_panel *panel, bool hold)
 {
 	struct nt36532 *ctx;
+	bool prepared, force_reset;
 
 	if (!panel || panel->funcs != &nt36532_panel_funcs)
 		return false;
@@ -326,9 +327,14 @@ bool nt36532_touch_wake_power(struct drm_panel *panel, bool hold)
 	if (ctx->panel_info->supplies != lapis_supplies)
 		return false;
 
-	if (hold && (!ctx->prepared || ctx->force_reset))
+	mutex_lock(&ctx->lock);
+	prepared = ctx->prepared;
+	force_reset = ctx->force_reset;
+	mutex_unlock(&ctx->lock);
+
+	if (hold && (!prepared || force_reset))
 		return false;
-	if (!hold && ctx->touch_wake_power && !ctx->prepared)
+	if (!hold && ctx->touch_wake_power && !prepared)
 		nt36532_power_off(ctx);
 	ctx->touch_wake_power = hold;
 	return true;
@@ -341,7 +347,9 @@ static int nt36532_prepare(struct drm_panel *panel)
 	unsigned int nsupplies = ctx->panel_info->num_supplies;
 	int ret;
 
+	mutex_lock(&ctx->lock);
 	ctx->force_reset = false;
+	mutex_unlock(&ctx->lock);
 	/* Reuse the existing regulator votes exactly once. */
 	if (ctx->touch_wake_power) {
 		ctx->touch_wake_power = false;
@@ -374,9 +382,7 @@ static int nt36532_prepare(struct drm_panel *panel)
 powered:
 	ret = backlight_disable(ctx->backlight);
 	if (ret) {
-		ktz8866_bias_disable();
-		regulator_bulk_disable(nsupplies, ctx->supplies);
-		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+		nt36532_power_off(ctx);
 		return ret;
 	}
 
@@ -399,9 +405,7 @@ powered:
 	}
 	mutex_unlock(&ctx->lock);
 	if (ret < 0) {
-		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-		regulator_bulk_disable(nsupplies, ctx->supplies);
-		ktz8866_bias_disable();
+		nt36532_power_off(ctx);
 		return ret;
 	}
 

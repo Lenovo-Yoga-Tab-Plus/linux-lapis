@@ -293,9 +293,9 @@ static int nvt_parse_fw(const struct firmware *fw, struct nvt_partition **out,
 	}
 	for (i = 0; i < info; i++) {
 		unsigned int n = i + 2;
-		u32 off = found_header && second ? end - 0x10 : 0x30 + i * 0x10;
+		u64 off = found_header && second ? (u64)end - 0x10 : 0x30 + (u64)i * 0x10;
 
-		if ((u64)off + 0x10 > fw->size)
+		if (off + 0x10 > fw->size)
 			goto bad;
 		p[n].sram = nvt_le32(fw->data + off);
 		p[n].size = nvt_le32(fw->data + off + 4);
@@ -306,9 +306,9 @@ static int nvt_parse_fw(const struct firmware *fw, struct nvt_partition **out,
 	}
 	for (i = 0; i < overlay; i++) {
 		unsigned int n = 2 + info + i;
-		u32 off = p[1].bin + i * 0x10;
+		u64 off = (u64)p[1].bin + (u64)i * 0x10;
 
-		if ((u64)off + 0x10 > fw->size)
+		if (off + 0x10 > fw->size)
 			goto bad;
 		p[n].sram = nvt_le32(fw->data + off);
 		p[n].size = nvt_le32(fw->data + off + 4);
@@ -1362,7 +1362,7 @@ static ssize_t pen_stats_show(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&ts->lock);
 	return len;
 }
-static DEVICE_ATTR_RO(pen_stats);
+static DEVICE_ATTR(pen_stats, 0400, pen_stats_show, NULL);
 
 static ssize_t pen_frame_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
@@ -1381,7 +1381,7 @@ static ssize_t pen_frame_show(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&ts->lock);
 	return len;
 }
-static DEVICE_ATTR_RO(pen_frame);
+static DEVICE_ATTR(pen_frame, 0400, pen_frame_show, NULL);
 
 static struct attribute *nvt_attrs[] = {
 	&dev_attr_touch_stats.attr,
@@ -1679,6 +1679,8 @@ static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
 
 	mutex_lock(&ts->lock);
 	ts->panel_ready = false;
+	if (!device_may_wakeup(&ts->spi->dev))
+		nvt_disarm_gesture(ts);
 	nvt_stop_events(ts, true);
 	if (ts->gesture_armed && !nt36532_touch_wake_power(follower->panel, true))
 		nvt_disarm_gesture(ts);
@@ -1698,12 +1700,26 @@ static const struct drm_panel_follower_funcs nvt_panel_funcs = {
 
 static void nvt_quiesce(struct nt36532e *ts, bool allow_wake)
 {
+	struct drm_panel *panel = ts->panel_follower.panel;
+	bool release_wake_power = false;
+
 	mutex_lock(&ts->lock);
 	ts->suspended = true;
-	if (!device_may_wakeup(&ts->spi->dev))
+	if (!allow_wake || !device_may_wakeup(&ts->spi->dev)) {
+		if (ts->gesture_armed)
+			release_wake_power = true;
 		nvt_disarm_gesture(ts);
+	}
 	nvt_stop_events(ts, allow_wake);
 	mutex_unlock(&ts->lock);
+	if (release_wake_power && panel) {
+		mutex_lock(&panel->follower_lock);
+		mutex_lock(&ts->lock);
+		if (!ts->gesture_armed)
+			nt36532_touch_wake_power(panel, false);
+		mutex_unlock(&ts->lock);
+		mutex_unlock(&panel->follower_lock);
+	}
 	cancel_delayed_work_sync(&ts->pen_detect_work);
 	cancel_work_sync(&ts->resume_work);
 	cancel_work_sync(&ts->pen_rate_work);

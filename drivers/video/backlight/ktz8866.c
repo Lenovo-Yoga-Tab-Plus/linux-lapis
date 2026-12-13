@@ -198,6 +198,7 @@ void ktz8866_bias_disable(void)
 	gpiod_set_value_cansleep(priv->enp_gpio, 0);
 	msleep(5);
 	bl_ic_ktz8866_hw_en(false);
+	priv->led_state_valid = false;
 }
 EXPORT_SYMBOL_GPL(ktz8866_bias_disable);
 
@@ -570,6 +571,13 @@ static const struct attribute_group ktz8866_bl_group = {
 	.attrs = ktz8866_bl_attrs,
 };
 
+static void ktz8866_bl_group_remove(void *data)
+{
+	struct backlight_device *bd = data;
+
+	sysfs_remove_group(&bd->dev.kobj, &ktz8866_bl_group);
+}
+
 static struct attribute *ktz8866_reg_attrs[] = {
 	&dev_attr_reg_dump.attr,
 	&dev_attr_hbm_level.attr,
@@ -695,9 +703,13 @@ static int ktz8866_probe(struct i2c_client *client)
 
 	i2c_set_clientdata(client, backlight_dev);
 
-	ret = devm_device_add_group(&backlight_dev->dev, &ktz8866_bl_group);
+	ret = sysfs_create_group(&backlight_dev->dev.kobj, &ktz8866_bl_group);
 	if (ret)
 		return dev_err_probe(&client->dev, ret, "hbm attribute\n");
+	ret = devm_add_action_or_reset(&client->dev, ktz8866_bl_group_remove,
+				       backlight_dev);
+	if (ret)
+		return ret;
 
 	priv = ktz;
 	ret = devm_add_action_or_reset(&client->dev, ktz8866_priv_drop, ktz);

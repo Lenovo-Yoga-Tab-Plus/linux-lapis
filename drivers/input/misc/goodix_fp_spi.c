@@ -188,7 +188,6 @@ static void gf_sendnlmsg(u8 event)
 
 static void gf_nl_data_ready(struct sk_buff *skb)
 {
-	struct nlmsghdr *nlh;
 	u32 pid;
 
 	if (!netlink_capable(skb, CAP_SYS_ADMIN))
@@ -197,8 +196,7 @@ static void gf_nl_data_ready(struct sk_buff *skb)
 	if (skb->len < nlmsg_total_size(0))
 		return;
 
-	nlh = nlmsg_hdr(skb);
-	pid = nlh->nlmsg_pid;
+	pid = NETLINK_CB(skb).portid;
 	WRITE_ONCE(nl_pid, pid);
 	pr_debug("HAL netlink pid %u registered\n", pid);
 }
@@ -482,11 +480,16 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		u32 pid;
 
 		/*
-		 * The process that opened /dev/goodix_fp may bind the netlink
-		 * port without CAP_SYS_ADMIN. Arbitrary netlink senders cannot.
+		 * The process that opened /dev/goodix_fp may bind only its own
+		 * netlink portid (or 0 to unregister) without CAP_SYS_ADMIN.
 		 */
 		if (copy_from_user(&pid, (void __user *)arg, sizeof(pid))) {
 			retval = -EFAULT;
+			break;
+		}
+		if (pid && pid != task_tgid_vnr(current) &&
+		    pid != task_pid_vnr(current) && !capable(CAP_SYS_ADMIN)) {
+			retval = -EPERM;
 			break;
 		}
 		WRITE_ONCE(nl_pid, pid);
@@ -686,8 +689,6 @@ static int gf_probe(struct platform_device *pdev)
 		goto err_free;
 	}
 
-	device_init_wakeup(dev, true);
-
 	gf_dev->misc.minor = MISC_DYNAMIC_MINOR;
 	gf_dev->misc.name = GF_DEV_NAME;
 	gf_dev->misc.fops = &gf_fops;
@@ -699,6 +700,8 @@ static int gf_probe(struct platform_device *pdev)
 		goto err_free;
 	}
 
+	device_init_wakeup(dev, true);
+
 	return 0;
 
 err_free:
@@ -709,6 +712,8 @@ err_free:
 static void gf_remove(struct platform_device *pdev)
 {
 	struct gf_dev *gf_dev = platform_get_drvdata(pdev);
+
+	device_init_wakeup(&pdev->dev, false);
 
 	mutex_lock(&gf_dev->lock);
 	gf_dev->removed = true;

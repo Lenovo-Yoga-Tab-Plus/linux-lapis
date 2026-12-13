@@ -201,6 +201,7 @@ struct dpu_encoder_phys {
 	struct dpu_hw_intf_timing_params timing_params;
 	u32 avr_min_fps;
 	bool avr_enabled;
+	bool avr_disable_pending;
 };
 
 static inline int dpu_encoder_phys_inc_pending(struct dpu_encoder_phys *phys)
