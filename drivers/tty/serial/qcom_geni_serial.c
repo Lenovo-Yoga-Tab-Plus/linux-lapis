@@ -1348,6 +1348,7 @@ static int qcom_geni_serial_port_setup(struct uart_port *uport)
 	u32 rxstale = DEFAULT_BITS_PER_CHAR * STALE_TIMEOUT;
 	u32 proto;
 	u32 pin_swap;
+	u32 irq_en;
 	int ret;
 
 	proto = geni_se_read_proto(&port->se);
@@ -1394,6 +1395,19 @@ static int qcom_geni_serial_port_setup(struct uart_port *uport)
 	geni_se_init(&port->se, UART_RX_WM, port->rx_fifo_depth - 2);
 	geni_se_select_mode(&port->se, port->fifo_mode ? GENI_SE_FIFO :
 							 port->dev_data->mode);
+	/*
+	 * geni_se_init() enables M_IO_DATA_{ASSERT,DEASSERT}_EN in
+	 * SE_GENI_M_IRQ_EN, firing an interrupt on every IO/CTS edge.
+	 * qcom_geni_serial_isr() ignores these bits (hardware flow control
+	 * is handled autonomously by SE_UART_TX_TRANS_CFG), so leaving them
+	 * unmasked causes an IRQ storm when an idle peer (e.g. Bluetooth)
+	 * toggles CTS on radio wake cycles.
+	 */
+	irq_en = readl(uport->membase + SE_GENI_M_IRQ_EN);
+	irq_en &= ~(M_IO_DATA_ASSERT_EN | M_IO_DATA_DEASSERT_EN);
+	writel(irq_en, uport->membase + SE_GENI_M_IRQ_EN);
+	writel(M_IO_DATA_ASSERT_EN | M_IO_DATA_DEASSERT_EN,
+	       uport->membase + SE_GENI_M_IRQ_CLEAR);
 	port->setup = true;
 
 	return 0;
