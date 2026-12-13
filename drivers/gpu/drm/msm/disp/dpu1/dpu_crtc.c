@@ -313,7 +313,7 @@ static bool dpu_crtc_get_scanout_position(struct drm_crtc *crtc,
 	if (line < vactive_start)
 		line -= vactive_start;
 	else if (line > vactive_end)
-		line = line - vfp_end - vactive_start;
+		line = min(line, vfp_end) - vfp_end - vactive_start;
 	else
 		line -= vactive_start;
 

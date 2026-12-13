@@ -609,6 +609,47 @@ static void dpu_hw_intf_program_intf_cmd_cfg(struct dpu_hw_intf *intf,
  * @addr: mapped register io address of MDP
  * @mdss_rev: dpu core's major and minor versions
  */
+static void dpu_hw_intf_setup_avr(struct dpu_hw_intf *intf,
+				  const struct dpu_hw_intf_timing_params *p,
+				  u32 default_fps, u32 min_fps)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+	u32 hsync_period, vsync_period;
+	u32 add_porches = 0;
+	u32 avr_vtotal;
+
+	if (!p || !min_fps || min_fps > default_fps)
+		return;
+
+	hsync_period = p->hsync_pulse_width + p->h_back_porch +
+		       p->width + p->h_front_porch;
+	vsync_period = p->vsync_pulse_width + p->v_back_porch +
+		       p->height + p->v_front_porch;
+
+	if (default_fps > min_fps)
+		add_porches = div_u64((u64)vsync_period * (default_fps - min_fps),
+				      min_fps);
+
+	avr_vtotal = (vsync_period + add_porches) * hsync_period;
+	DPU_REG_WRITE(c, INTF_AVR_VTOTAL, avr_vtotal);
+}
+
+static void dpu_hw_intf_avr_ctrl(struct dpu_hw_intf *intf, bool enable)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+
+	DPU_REG_WRITE(c, INTF_AVR_CONTROL, enable ? BIT(0) : 0);
+	/* Continuous AVR mode: hold in extended VFP until AVR_TRIGGER or AVR_VTOTAL. */
+	DPU_REG_WRITE(c, INTF_AVR_MODE, 0);
+}
+
+static void dpu_hw_intf_avr_trigger(struct dpu_hw_intf *intf)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+
+	DPU_REG_WRITE(c, INTF_AVR_TRIGGER, 0x1);
+}
+
 struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 				     const struct dpu_intf_cfg *cfg,
 				     void __iomem *addr,
@@ -659,6 +700,9 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 		else
 			c->ops.vsync_sel = dpu_hw_intf_vsync_sel;
 		c->ops.disable_autorefresh = dpu_hw_intf_disable_autorefresh;
+		c->ops.setup_avr = dpu_hw_intf_setup_avr;
+		c->ops.avr_ctrl = dpu_hw_intf_avr_ctrl;
+		c->ops.avr_trigger = dpu_hw_intf_avr_trigger;
 	}
 
 	/* Technically, INTF_CONFIG2 is present for DPU 5.0+, but

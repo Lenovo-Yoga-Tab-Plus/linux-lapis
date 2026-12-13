@@ -157,6 +157,8 @@ static bool can_do_async(struct drm_atomic_commit *state,
 			return false;
 		if (!crtc_state->active)
 			return false;
+		if (crtc_state->vrr_enabled)
+			return false;
 		if (++num_crtcs > 1)
 			return false;
 		*async_crtc = crtc;

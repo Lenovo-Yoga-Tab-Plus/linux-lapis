@@ -100,6 +100,7 @@ int msm_dsi_host_update_timing(struct mipi_dsi_host *host,
 bool msm_dsi_host_timing_db_enabled(struct mipi_dsi_host *host);
 void msm_dsi_host_flush_timing(struct mipi_dsi_host *host);
 void msm_dsi_host_disable_timing_db(struct mipi_dsi_host *host);
+void msm_dsi_host_setup_avr(struct mipi_dsi_host *host, bool enable);
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode);
 unsigned long msm_dsi_host_get_mode_flags(struct mipi_dsi_host *host);

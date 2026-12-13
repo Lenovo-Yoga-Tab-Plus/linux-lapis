@@ -187,6 +187,7 @@ struct msm_dsi_host {
 	bool power_on;
 	bool enabled;
 	bool timing_db_enabled;
+	bool avr_enabled;
 	int irq;
 };
 
@@ -848,6 +849,8 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 		data |= DSI_VID_CFG0_VIRT_CHANNEL(msm_host->channel);
 		if (msm_dsi_host_is_wide_bus_enabled(&msm_host->base))
 			data |= DSI_VID_CFG0_DATABUS_WIDEN;
+		if (msm_host->avr_enabled)
+			data |= DSI_VID_CFG0_AVR_SUPPORT_ENABLE;
 		dsi_write(msm_host, REG_DSI_VID_CFG0, data);
 
 		/* Do not swap RGB colors */
@@ -2816,6 +2819,25 @@ void msm_dsi_host_disable_timing_db(struct mipi_dsi_host *host)
 		wmb(); /* Ensure the timing DB update is latched. */
 	}
 	msm_host->timing_db_enabled = false;
+	mutex_unlock(&msm_host->dev_mutex);
+}
+
+void msm_dsi_host_setup_avr(struct mipi_dsi_host *host, bool enable)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	u32 data;
+
+	mutex_lock(&msm_host->dev_mutex);
+	msm_host->avr_enabled = enable;
+	if (msm_host->power_on && (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+		data = dsi_read(msm_host, REG_DSI_VID_CFG0);
+		if (enable)
+			data |= DSI_VID_CFG0_AVR_SUPPORT_ENABLE;
+		else
+			data &= ~DSI_VID_CFG0_AVR_SUPPORT_ENABLE;
+		dsi_write(msm_host, REG_DSI_VID_CFG0, data);
+		wmb(); /* Ensure DSI video engine latches AVR_SUPPORT_ENABLE. */
+	}
 	mutex_unlock(&msm_host->dev_mutex);
 }
 

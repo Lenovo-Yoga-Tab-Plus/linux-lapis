@@ -30,6 +30,8 @@ nt36532_pen_link_mode(struct drm_panel *panel,
 const struct drm_display_mode *
 nt36532_link_mode(struct drm_panel *panel,
 		  const struct drm_display_mode *requested);
+unsigned int nt36532_vrr_min_fps(struct drm_panel *panel,
+				 const struct drm_display_mode *mode);
 #else
 static inline bool nt36532_touch_wake_power(struct drm_panel *panel, bool hold)
 {
@@ -76,6 +78,12 @@ nt36532_link_mode(struct drm_panel *panel,
 		  const struct drm_display_mode *requested)
 {
 	return NULL;
+}
+
+static inline unsigned int nt36532_vrr_min_fps(struct drm_panel *panel,
+					       const struct drm_display_mode *mode)
+{
+	return 0;
 }
 #endif
 

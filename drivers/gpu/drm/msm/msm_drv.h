@@ -312,6 +312,9 @@ void msm_dsi_manager_disable_timing_db(struct drm_encoder *encoder);
 void msm_dsi_manager_pre_kickoff(struct drm_encoder *encoder);
 void msm_dsi_manager_post_kickoff(struct drm_encoder *encoder);
 bool msm_dsi_manager_mode_switch_failed(struct drm_encoder *encoder);
+unsigned int msm_dsi_manager_get_vrr_min_fps(struct drm_encoder *encoder,
+					     const struct drm_display_mode *mode);
+void msm_dsi_manager_setup_avr(struct drm_encoder *encoder, bool enable);
 #else
 static inline void __init msm_dsi_register(void)
 {
@@ -376,6 +379,18 @@ static inline void msm_dsi_manager_pre_kickoff(struct drm_encoder *encoder)
 }
 
 static inline void msm_dsi_manager_post_kickoff(struct drm_encoder *encoder)
+{
+}
+
+static inline unsigned int
+msm_dsi_manager_get_vrr_min_fps(struct drm_encoder *encoder,
+				const struct drm_display_mode *mode)
+{
+	return 0;
+}
+
+static inline void msm_dsi_manager_setup_avr(struct drm_encoder *encoder,
+					     bool enable)
 {
 }
 

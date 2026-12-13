@@ -198,6 +198,9 @@ struct dpu_encoder_phys {
 	wait_queue_head_t pending_kickoff_wq;
 	unsigned int irq[INTR_IDX_MAX];
 	bool has_intf_te;
+	struct dpu_hw_intf_timing_params timing_params;
+	u32 avr_min_fps;
+	bool avr_enabled;
 };
 
 static inline int dpu_encoder_phys_inc_pending(struct dpu_encoder_phys *phys)

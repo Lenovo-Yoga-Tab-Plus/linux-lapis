@@ -338,6 +338,66 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 
 	programmable_fetch_config(phys_enc, &timing_params);
+
+	phys_enc->timing_params = timing_params;
+	phys_enc->avr_min_fps = msm_dsi_manager_get_vrr_min_fps(
+					phys_enc->parent,
+					&phys_enc->cached_mode);
+}
+
+static bool dpu_encoder_phys_vid_needs_single_flush(
+		struct dpu_encoder_phys *phys_enc);
+
+static void dpu_encoder_phys_vid_update_avr(struct dpu_encoder_phys *phys_enc,
+					    bool force_setup)
+{
+	struct drm_crtc *crtc = phys_enc->parent ? phys_enc->parent->crtc : NULL;
+	u32 default_fps = drm_mode_vrefresh(&phys_enc->cached_mode);
+	u32 min_fps = phys_enc->avr_min_fps;
+	bool vrr_on = crtc && crtc->state && crtc->state->vrr_enabled;
+	bool want_avr;
+	unsigned long lock_flags;
+
+	if (!phys_enc->hw_intf || !phys_enc->hw_intf->ops.setup_avr ||
+	    !phys_enc->hw_intf->ops.avr_ctrl)
+		return;
+
+	want_avr = vrr_on && min_fps > 0 && default_fps > min_fps;
+	if (!force_setup && want_avr == phys_enc->avr_enabled)
+		return;
+
+	if (want_avr) {
+		if (dpu_encoder_phys_vid_is_master(phys_enc))
+			msm_dsi_manager_setup_avr(phys_enc->parent, true);
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+		phys_enc->hw_intf->ops.setup_avr(phys_enc->hw_intf,
+						 &phys_enc->timing_params,
+						 default_fps, min_fps);
+		phys_enc->hw_intf->ops.avr_ctrl(phys_enc->hw_intf, true);
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+	} else {
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+		phys_enc->hw_intf->ops.avr_ctrl(phys_enc->hw_intf, false);
+		if (phys_enc->avr_enabled && phys_enc->hw_intf->ops.avr_trigger)
+			phys_enc->hw_intf->ops.avr_trigger(phys_enc->hw_intf);
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+		if (dpu_encoder_phys_vid_is_master(phys_enc))
+			msm_dsi_manager_setup_avr(phys_enc->parent, false);
+	}
+
+	if (phys_enc->hw_ctl && phys_enc->hw_ctl->ops.update_pending_flush_intf &&
+	    (!dpu_encoder_phys_vid_needs_single_flush(phys_enc) ||
+	     dpu_encoder_phys_vid_is_master(phys_enc)))
+		phys_enc->hw_ctl->ops.update_pending_flush_intf(
+			phys_enc->hw_ctl, phys_enc->hw_intf->idx);
+
+	if (want_avr != phys_enc->avr_enabled && dpu_encoder_phys_vid_is_master(phys_enc))
+		DRM_INFO("dpu_avr: intf%d %s (%u-%u Hz)\n",
+			 phys_enc->hw_intf->idx - INTF_0,
+			 want_avr ? "ON" : "OFF",
+			 min_fps, default_fps);
+
+	phys_enc->avr_enabled = want_avr;
 }
 
 static void dpu_encoder_phys_vid_vblank_irq(void *arg)
@@ -396,6 +456,20 @@ static void dpu_encoder_phys_vid_atomic_mode_set(
 		struct drm_crtc_state *crtc_state,
 		struct drm_connector_state *conn_state)
 {
+	unsigned long lock_flags;
+
+	if (phys_enc->avr_enabled && phys_enc->hw_intf &&
+	    phys_enc->hw_intf->ops.avr_ctrl) {
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+		phys_enc->hw_intf->ops.avr_ctrl(phys_enc->hw_intf, false);
+		if (phys_enc->hw_intf->ops.avr_trigger)
+			phys_enc->hw_intf->ops.avr_trigger(phys_enc->hw_intf);
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+		if (dpu_encoder_phys_vid_is_master(phys_enc))
+			msm_dsi_manager_setup_avr(phys_enc->parent, false);
+		phys_enc->avr_enabled = false;
+	}
+
 	phys_enc->irq[INTR_IDX_VSYNC] = phys_enc->hw_intf->cap->intr_vsync;
 
 	phys_enc->irq[INTR_IDX_UNDERRUN] = phys_enc->hw_intf->cap->intr_underrun;
@@ -473,6 +547,7 @@ static void dpu_encoder_phys_vid_enable(struct dpu_encoder_phys *phys_enc)
 	dpu_encoder_helper_phys_setup_cdm(phys_enc, fmt, CDM_CDWN_OUTPUT_HDMI);
 
 	dpu_encoder_phys_vid_setup_timing_engine(phys_enc);
+	dpu_encoder_phys_vid_update_avr(phys_enc, true);
 
 	/*
 	 * For single flush cases (dual-ctl or pp-split), skip setting the
@@ -547,8 +622,11 @@ static int dpu_encoder_phys_vid_wait_for_commit_done(
 		return 0;
 
 	ret = wait_event_timeout(phys_enc->pending_kickoff_wq,
-		(hw_ctl->ops.get_flush_register(hw_ctl) == 0),
-		msecs_to_jiffies(50));
+		(hw_ctl->ops.get_flush_register(hw_ctl) == 0) &&
+		(!phys_enc->avr_enabled ||
+		 !dpu_encoder_phys_vid_is_master(phys_enc) ||
+		 !atomic_read(&phys_enc->pending_kickoff_cnt)),
+		msecs_to_jiffies(phys_enc->avr_enabled ? 100 : 50));
 	if (ret <= 0) {
 		DPU_ERROR("vblank timeout: %x\n", hw_ctl->ops.get_flush_register(hw_ctl));
 		return -ETIMEDOUT;
@@ -565,6 +643,8 @@ static void dpu_encoder_phys_vid_prepare_for_kickoff(
 	struct drm_encoder *drm_enc;
 
 	drm_enc = phys_enc->parent;
+
+	dpu_encoder_phys_vid_update_avr(phys_enc, false);
 
 	ctl = phys_enc->hw_ctl;
 	if (!ctl->ops.wait_reset_status)
@@ -607,6 +687,17 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 	if (phys_enc->enable_state == DPU_ENC_DISABLED) {
 		DPU_ERROR("already disabled\n");
 		return;
+	}
+
+	if (phys_enc->avr_enabled && phys_enc->hw_intf->ops.avr_ctrl) {
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+		phys_enc->hw_intf->ops.avr_ctrl(phys_enc->hw_intf, false);
+		if (phys_enc->hw_intf->ops.avr_trigger)
+			phys_enc->hw_intf->ops.avr_trigger(phys_enc->hw_intf);
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+		if (dpu_encoder_phys_vid_is_master(phys_enc))
+			msm_dsi_manager_setup_avr(phys_enc->parent, false);
+		phys_enc->avr_enabled = false;
 	}
 
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
@@ -673,6 +764,12 @@ static void dpu_encoder_phys_vid_handle_post_kickoff(
 		phys_enc->hw_intf->ops.enable_timing(phys_enc->hw_intf, 1);
 		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 		phys_enc->enable_state = DPU_ENC_ENABLED;
+	}
+
+	if (phys_enc->avr_enabled && phys_enc->hw_intf->ops.avr_trigger) {
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+		phys_enc->hw_intf->ops.avr_trigger(phys_enc->hw_intf);
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 	}
 }
 

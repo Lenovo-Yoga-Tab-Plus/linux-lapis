@@ -920,6 +920,62 @@ out:
 	drm_bridge_put(bridge);
 }
 
+unsigned int msm_dsi_manager_get_vrr_min_fps(struct drm_encoder *encoder,
+					     const struct drm_display_mode *mode)
+{
+	struct drm_bridge *bridge;
+	struct msm_dsi *dsi;
+	unsigned int min_fps = 0;
+	int id;
+
+	if (!encoder || !mode)
+		return 0;
+
+	bridge = drm_bridge_chain_get_first_bridge(encoder);
+	if (!bridge || bridge->funcs != &dsi_mgr_bridge_funcs)
+		goto out;
+
+	id = dsi_mgr_bridge_get_id(bridge);
+	dsi = dsi_mgr_get_dsi(id);
+	if (dsi && dsi->next_bridge)
+		min_fps = nt36532_vrr_min_fps(
+				drm_panel_bridge_get_panel(dsi->next_bridge),
+				mode);
+
+out:
+	drm_bridge_put(bridge);
+	return min_fps;
+}
+
+void msm_dsi_manager_setup_avr(struct drm_encoder *encoder, bool enable)
+{
+	struct drm_bridge *bridge;
+	struct msm_dsi *dsi, *other;
+	int id;
+
+	if (!encoder)
+		return;
+
+	bridge = drm_bridge_chain_get_first_bridge(encoder);
+	if (!bridge || bridge->funcs != &dsi_mgr_bridge_funcs)
+		goto out;
+
+	id = dsi_mgr_bridge_get_id(bridge);
+	if (IS_BONDED_DSI() && !IS_MASTER_DSI_LINK(id))
+		goto out;
+
+	dsi = dsi_mgr_get_dsi(id);
+	if (dsi && dsi->host)
+		msm_dsi_host_setup_avr(dsi->host, enable);
+
+	other = dsi_mgr_get_other_dsi(id);
+	if (IS_BONDED_DSI() && other && other->host)
+		msm_dsi_host_setup_avr(other->host, enable);
+
+out:
+	drm_bridge_put(bridge);
+}
+
 /* initialize bridge */
 int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 				   struct drm_encoder *encoder)
