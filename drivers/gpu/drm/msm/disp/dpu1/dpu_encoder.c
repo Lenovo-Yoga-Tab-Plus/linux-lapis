@@ -1818,6 +1818,19 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 		if (phys->split_role != ENC_ROLE_SLAVE)
 			set_bit(i, dpu_enc->frame_busy_mask);
 
+		/*
+		 * With a shared CTL the video master already submits both
+		 * interfaces' pending bits. A second trigger can straddle
+		 * vblank and re-arm DSC. Only the master handles the VSYNC
+		 * interrupt that retires the pending kickoff.
+		 */
+		if (phys->split_role == ENC_ROLE_SLAVE &&
+		    phys->intf_mode == INTF_MODE_VIDEO &&
+		    dpu_enc->cur_master &&
+		    dpu_enc->cur_master->enable_state != DPU_ENC_DISABLED &&
+		    ctl == dpu_enc->cur_master->hw_ctl)
+			continue;
+
 		if (!phys->ops.needs_single_flush ||
 				!phys->ops.needs_single_flush(phys))
 			_dpu_encoder_trigger_flush(&dpu_enc->base, phys, 0x0);
