@@ -3527,13 +3527,3 @@
 &pmk8550_rtc {
 	qcom,uefi-rtc-info;
 };
-
-/*
- * Stock TB520FU reserves the QCE crypto engine for TrustZone and Linux 7.4
- * marks CRYPTO_DEV_QCE BROKEN. Leaving &crypto enabled with no bound driver
- * blocks fw_devlink sync_state on aggre2_noc and mc_virt, pinning LPDDR5X at
- * 3.19 GHz and preventing CXSD/AOSD/DDR deep sleep.
- */
-&crypto {
-	status = "disabled";
-};
