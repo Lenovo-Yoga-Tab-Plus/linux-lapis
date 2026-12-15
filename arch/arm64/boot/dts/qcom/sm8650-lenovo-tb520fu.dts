@@ -1282,6 +1282,24 @@
 			};
 		};
 
+		tdm-iv-dai-link {
+			link-name = "Secondary TDM IV Sense";
+
+			cpu {
+				sound-dai = <&q6apmbedai SECONDARY_TDM_TX_0>;
+			};
+
+			codec {
+				sound-dai = <&lapis_amp0>, <&lapis_amp1>,
+					    <&lapis_amp2>, <&lapis_amp3>,
+					    <&lapis_amp4>, <&lapis_amp5>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+
 		dp-dai-link {
 			link-name = "DisplayPort Playback";
 
@@ -3069,6 +3087,13 @@
 
 	dai@28 {
 		reg = <SECONDARY_TDM_RX_0>;
+		clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT
+				   LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "bclk";
+	};
+
+	dai@29 {
+		reg = <SECONDARY_TDM_TX_0>;
 		clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT
 				   LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
 		clock-names = "bclk";
