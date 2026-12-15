@@ -292,6 +292,7 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	channels->max = 2;
 	switch (cpu_dai->id) {
 	case SECONDARY_TDM_RX_0:
+	case SECONDARY_TDM_TX_0:
 		if (data->priv->tdm_hw_params == sc8280xp_caihong_tdm_hw_params) {
 			snd_mask_reset(fmt, SNDRV_PCM_FORMAT_S16_LE);
 			snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
