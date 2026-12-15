@@ -32,10 +32,12 @@ struct apm_graph_mgmt_cmd {
 
 static struct q6apm *g_apm;
 
+#define TB520FU_AW_CALIBRATION_FIRMWARE \
+		"awinic/tb520fu-aw88461-speaker-cal.bin"
 #define CAIHONG_AW_CALIBRATION_FIRMWARE \
 		"awinic/caihong-aw88261-speaker-cal.bin"
 #define CAIHONG_AW_INBAND_SIZE_THRESHOLD	256
-#define CAIHONG_AW_OOB_BUFFER_SIZE		SZ_8K
+#define CAIHONG_AW_OOB_BUFFER_SIZE		SZ_64K
 
 static int q6apm_map_caihong_aw_calibration(struct q6apm_graph *graph)
 {
@@ -163,19 +165,42 @@ static int q6apm_send_caihong_aw_calibration_record(
 	return ret;
 }
 
+static bool q6apm_graph_has_module_iid(struct q6apm_graph *graph, u32 iid)
+{
+	struct audioreach_sub_graph *sgs;
+	struct audioreach_container *container;
+	struct audioreach_module *module;
+
+	list_for_each_entry(sgs, &graph->info->sg_list, node) {
+		list_for_each_entry(container, &sgs->container_list, node) {
+			list_for_each_entry(module, &container->modules_list, node) {
+				if (module->instance_id == iid)
+					return true;
+			}
+		}
+	}
+
+	return false;
+}
+
 static int q6apm_graph_load_caihong_aw_calibration(struct q6apm_graph *graph)
 {
 	const struct firmware *fw;
 	size_t offset = 0;
 	unsigned int accepted = 0;
+	unsigned int skipped = 0;
 	unsigned int failed = 0;
 	bool locked = false;
 	int ret;
 
-	ret = request_firmware(&fw, CAIHONG_AW_CALIBRATION_FIRMWARE,
-			       graph->dev);
+	ret = firmware_request_nowarn(&fw, TB520FU_AW_CALIBRATION_FIRMWARE,
+				      graph->dev);
+	if (ret)
+		ret = request_firmware(&fw, CAIHONG_AW_CALIBRATION_FIRMWARE,
+				       graph->dev);
 	if (ret) {
-		dev_err(graph->dev, "failed to load %s: %d\n",
+		dev_err(graph->dev, "failed to load %s or %s: %d\n",
+			TB520FU_AW_CALIBRATION_FIRMWARE,
 			CAIHONG_AW_CALIBRATION_FIRMWARE, ret);
 		return ret;
 	}
@@ -209,6 +234,12 @@ static int q6apm_graph_load_caihong_aw_calibration(struct q6apm_graph *graph)
 			goto out_invalid;
 		}
 
+		if (!q6apm_graph_has_module_iid(graph, param->module_instance_id)) {
+			skipped++;
+			offset += record_size;
+			continue;
+		}
+
 		ret = q6apm_send_caihong_aw_calibration_record(
 			graph, fw->data + offset, record_size);
 		if (ret) {
@@ -224,9 +255,9 @@ static int q6apm_graph_load_caihong_aw_calibration(struct q6apm_graph *graph)
 		offset += record_size;
 	}
 
-	dev_dbg(graph->dev,
-		 "Caihong Awinic speaker calibration: %u accepted, %u rejected, %zu bytes\n",
-		 accepted, failed, fw->size);
+	dev_info(graph->dev,
+		 "Awinic speaker calibration: %u accepted, %u skipped, %u rejected, %zu bytes\n",
+		 accepted, skipped, failed, fw->size);
 	ret = 0;
 
 	goto out_release;
