@@ -355,7 +355,7 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	for (i = 0; i < qcom->num_ports; i++) {
 		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
 		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
-			dev_err(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
+			dev_dbg(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
 	}
 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
 

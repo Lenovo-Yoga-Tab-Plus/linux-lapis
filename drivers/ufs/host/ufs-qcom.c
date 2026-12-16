@@ -2318,7 +2318,7 @@ static int ufs_qcom_mcq_config_resource(struct ufs_hba *hba)
 	/* Map the MCQ configuration region */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "mcq");
 	if (!res) {
-		dev_err(hba->dev, "MCQ resource not found in device tree\n");
+		dev_info(hba->dev, "MCQ resource not found in device tree\n");
 		return -ENODEV;
 	}
 

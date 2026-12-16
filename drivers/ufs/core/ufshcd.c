@@ -11104,8 +11104,12 @@ static int ufshcd_add_scsi_host(struct ufs_hba *hba)
 			/* Continue with SDB mode */
 			ufshcd_mcq_disable(hba);
 			use_mcq_mode = false;
-			dev_err(hba->dev, "MCQ mode is disabled, err=%d\n",
-				err);
+			if (err == -ENODEV)
+				dev_info(hba->dev, "MCQ mode is disabled, err=%d\n",
+					 err);
+			else
+				dev_err(hba->dev, "MCQ mode is disabled, err=%d\n",
+					err);
 		}
 	}
 	if (!is_mcq_supported(hba) && !hba->lsdb_sup) {

@@ -451,7 +451,7 @@ static void nt36532_backlight_work(struct work_struct *work)
 	if (ret && !lapis)
 		goto error;
 	if (ret)
-		dev_warn_ratelimited(dev, "Vblank wait failed (%d), using settled panel\n", ret);
+		dev_dbg_ratelimited(dev, "Vblank wait failed (%d), using settled panel\n", ret);
 
 	ret = backlight_enable(ctx->backlight);
 	if (lapis && ret == -ETIMEDOUT) {
