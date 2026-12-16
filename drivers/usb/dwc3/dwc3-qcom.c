@@ -368,15 +368,14 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup, bool runtime)
 		return 0;
 
 	/*
-	 * The HS PHY quirks keep it out of L2. Gating the clocks anyway
-	 * makes the next runtime resume hang in its callback when a USB
-	 * host connects: the Type-C I2C suspend and the UFS resume then
-	 * wait behind it, and the tablet freezes. A charger never resumes
-	 * the controller. System suspend has been gating these clocks, so
-	 * only runtime suspend refuses.
+	 * TB520FU can hang on reconnect if the glue clocks are gated
+	 * outside L2. Keep the glue live for an idle peripheral while
+	 * allowing the core and PHYs to suspend. Host mode still needs
+	 * the wake IRQ setup below, so roll back if L2 was not reached.
 	 */
-	if (runtime && !dwc3_qcom_hsphy_in_l2(qcom))
-		return -EBUSY;
+	if (runtime && of_machine_is_compatible("lenovo,tb520fu") &&
+	    !dwc3_qcom_hsphy_in_l2(qcom))
+		return dwc3_qcom_is_host(qcom) ? -EBUSY : 0;
 
 	if (!dwc3_qcom_hsphy_in_l2(qcom))
 		dev_dbg(qcom->dev, "HS-PHY not in L2\n");
@@ -927,14 +926,7 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 	int ret;
 
-	/*
-	 * Check before dwc3_runtime_suspend() drops the gadget. The HS PHY
-	 * on this SoC does not enter L2, and suspending anyway is what makes
-	 * the next host connect hang.
-	 */
-	if (!dwc3_qcom_hsphy_in_l2(qcom))
-		return -EBUSY;
-
+	/* The core may only enable SUSPHY during runtime suspend. */
 	ret = dwc3_runtime_suspend(&qcom->dwc);
 	if (ret)
 		return ret;
