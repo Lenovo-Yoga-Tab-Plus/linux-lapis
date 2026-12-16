@@ -88,6 +88,8 @@ struct dwc3_qcom {
 	struct icc_path		*icc_path_apps;
 
 	enum usb_role		current_role;
+	enum usb_role		requested_role;
+	struct work_struct	role_work;
 	bool			ignore_pipe_clk;
 	bool			dp_active;
 	bool			dp_only;
@@ -344,19 +346,41 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
 		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
 }
 
-static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
+static bool dwc3_qcom_hsphy_in_l2(struct dwc3_qcom *qcom)
 {
+	int i;
 	u32 val;
+
+	for (i = 0; i < qcom->num_ports; i++) {
+		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
+		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
+			return false;
+	}
+
+	return true;
+}
+
+static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup, bool runtime)
+{
 	int i, ret;
 
 	if (qcom->is_suspended)
 		return 0;
 
-	for (i = 0; i < qcom->num_ports; i++) {
-		val = readl(qcom->qscratch_base + pwr_evnt_irq_stat_reg[i]);
-		if (!(val & PWR_EVNT_LPM_IN_L2_MASK))
-			dev_dbg(qcom->dev, "port-%d HS-PHY not in L2\n", i + 1);
-	}
+	/*
+	 * The HS PHY quirks keep it out of L2. Gating the clocks anyway
+	 * makes the next runtime resume hang in its callback when a USB
+	 * host connects: the Type-C I2C suspend and the UFS resume then
+	 * wait behind it, and the tablet freezes. A charger never resumes
+	 * the controller. System suspend has been gating these clocks, so
+	 * only runtime suspend refuses.
+	 */
+	if (runtime && !dwc3_qcom_hsphy_in_l2(qcom))
+		return -EBUSY;
+
+	if (!dwc3_qcom_hsphy_in_l2(qcom))
+		dev_dbg(qcom->dev, "HS-PHY not in L2\n");
+
 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
 
 	ret = dwc3_qcom_interconnect_disable(qcom);
@@ -623,35 +647,51 @@ static int dwc3_qcom_setup_irq(struct dwc3_qcom *qcom, struct platform_device *p
 	return 0;
 }
 
+/* Caller holds a runtime PM reference. Read the latest request under the
+ * same lock used for the mux so a delayed switch cannot undo a newer one.
+ */
+static void dwc3_qcom_apply_role(struct dwc3_qcom *qcom)
+{
+	enum usb_role role;
+
+	guard(mutex)(&qcom->pipe_clk_lock);
+	role = READ_ONCE(qcom->requested_role);
+	if (role == qcom->current_role)
+		return;
+
+	dwc3_qcom_update_pipe_clk(qcom);
+	dwc3_qcom_vbus_override_enable(qcom, role == USB_ROLE_DEVICE);
+	qcom->current_role = role;
+}
+
+static void dwc3_qcom_role_work(struct work_struct *work)
+{
+	struct dwc3_qcom *qcom = container_of(work, struct dwc3_qcom, role_work);
+	int ret;
+
+	ret = pm_runtime_resume_and_get(qcom->dev);
+	if (ret < 0) {
+		dev_err_ratelimited(qcom->dev, "USB role resume failed: %d\n", ret);
+		return;
+	}
+
+	dwc3_qcom_apply_role(qcom);
+	pm_runtime_put_autosuspend(qcom->dev);
+}
+
 static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_role)
 {
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 
-	if (qcom->current_role == next_role)
-		return;
-
-	if (pm_runtime_resume_and_get(qcom->dev)) {
-		dev_dbg(qcom->dev, "Failed to resume device\n");
+	/* A Type-C notification can itself be blocking runtime resume. */
+	WRITE_ONCE(qcom->requested_role, next_role);
+	if (pm_runtime_get_if_active(qcom->dev) <= 0) {
+		queue_work(system_freezable_wq, &qcom->role_work);
 		return;
 	}
 
-	mutex_lock(&qcom->pipe_clk_lock);
-	dwc3_qcom_update_pipe_clk(qcom);
-	mutex_unlock(&qcom->pipe_clk_lock);
-
-	if (qcom->current_role == USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, false);
-	else if (qcom->current_role != USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, true);
-
-	pm_runtime_mark_last_busy(qcom->dev);
-	pm_runtime_put_sync(qcom->dev);
-
-	/*
-	 * Current role changes via usb_role_switch_set_role callback protected
-	 * internally by mutex lock.
-	 */
-	qcom->current_role = next_role;
+	dwc3_qcom_apply_role(qcom);
+	pm_runtime_put_autosuspend(qcom->dev);
 }
 
 static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
@@ -691,6 +731,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	qcom->dev = &pdev->dev;
+	INIT_WORK(&qcom->role_work, dwc3_qcom_role_work);
 
 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
 	if (IS_ERR(qcom->resets)) {
@@ -766,6 +807,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 			qcom->current_role = USB_ROLE_DEVICE;
 	}
 
+	qcom->requested_role = qcom->current_role;
 	mutex_init(&qcom->pipe_clk_lock);
 	qcom->dwc.glue_ops = &dwc3_qcom_glue_ops;
 
@@ -798,8 +840,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 interconnect_exit:
 	dwc3_qcom_interconnect_exit(qcom);
 remove_core:
+	disable_work_sync(&qcom->role_work);
 	dwc3_core_remove(&qcom->dwc);
 clk_disable:
+	cancel_work_sync(&qcom->role_work);
 	clk_bulk_disable_unprepare(qcom->num_clocks, qcom->clks);
 
 	return ret;
@@ -810,6 +854,7 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	struct dwc3 *dwc = platform_get_drvdata(pdev);
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 
+	disable_work_sync(&qcom->role_work);
 	if (qcom->mux)
 		typec_mux_unregister(qcom->mux);
 	if (pm_runtime_resume_and_get(qcom->dev) < 0)
@@ -833,7 +878,7 @@ static int dwc3_qcom_pm_suspend(struct device *dev)
 	if (ret)
 		return ret;
 
-	ret = dwc3_qcom_suspend(qcom, wakeup);
+	ret = dwc3_qcom_suspend(qcom, wakeup, false);
 	if (ret)
 		return ret;
 
@@ -882,11 +927,25 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 	int ret;
 
+	/*
+	 * Check before dwc3_runtime_suspend() drops the gadget. The HS PHY
+	 * on this SoC does not enter L2, and suspending anyway is what makes
+	 * the next host connect hang.
+	 */
+	if (!dwc3_qcom_hsphy_in_l2(qcom))
+		return -EBUSY;
+
 	ret = dwc3_runtime_suspend(&qcom->dwc);
 	if (ret)
 		return ret;
 
-	return dwc3_qcom_suspend(qcom, true);
+	ret = dwc3_qcom_suspend(qcom, true, true);
+	if (ret) {
+		dwc3_runtime_resume(&qcom->dwc);
+		return ret;
+	}
+
+	return 0;
 }
 
 static int dwc3_qcom_runtime_resume(struct device *dev)
