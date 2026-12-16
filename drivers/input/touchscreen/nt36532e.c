@@ -116,10 +116,8 @@ struct nt36532e {
 	int pen_vibrator, pen_vibrator_error;
 	u8 pen_uplink, game_mode;
 	u8 panel_direction;
-	bool panel_direction_set;
 	u8 edge_deg, edge_dir;
 	u16 edge_y1, edge_y2;
-	bool edge_grid_set;
 	u8 pen_id[9];
 	bool pen_id_valid;
 	int last_error;
@@ -1257,10 +1255,8 @@ static ssize_t panel_direction_store(struct device *dev,
 	ret = nvt_pen_ready(ts);
 	if (!ret)
 		ret = nvt_host_command_only(ts, nvt_panel_dir_cmds[direction]);
-	if (!ret) {
+	if (!ret)
 		ts->panel_direction = direction;
-		ts->panel_direction_set = true;
-	}
 	mutex_unlock(&ts->lock);
 	return ret ? ret : count;
 }
@@ -1299,7 +1295,6 @@ static ssize_t edge_grid_store(struct device *dev, struct device_attribute *attr
 		ts->edge_dir = dir;
 		ts->edge_y1 = y1;
 		ts->edge_y2 = y2;
-		ts->edge_grid_set = true;
 	}
 	mutex_unlock(&ts->lock);
 	return ret ? ret : count;
@@ -1616,27 +1611,24 @@ static void nvt_resume_work(struct work_struct *work)
 					 ts->pen_uplink, uplink);
 			else
 				nvt_pen_uplink_pressure(ts, ts->pen_uplink);
-			nvt_host_command(ts, NVT_CMD_GAME_MODE,
-					 nvt_game_mode_sub(ts->game_mode));
 		}
 	}
-	if (ts->panel_direction_set &&
-	    ts->panel_direction < ARRAY_SIZE(nvt_panel_dir_cmds)) {
-		int dir_ret = nvt_host_command_only(ts,
-					nvt_panel_dir_cmds[ts->panel_direction]);
 
-		if (dir_ret)
-			dev_warn(dev, "panel direction %u restore failed: %d\n",
-				 ts->panel_direction, dir_ret);
-	}
-	if (ts->edge_grid_set) {
-		int grid_ret = nvt_apply_edge_grid(ts, ts->edge_deg,
-						   ts->edge_dir, ts->edge_y1,
-						   ts->edge_y2);
-
-		if (grid_ret)
-			dev_warn(dev, "edge grid restore failed: %d\n", grid_ret);
-	}
+	/* Firmware reload loses edge and palm settings. Restore Lenovo's
+	 * zero defaults too, even if userspace has never written sysfs.
+	 */
+	ret = nvt_host_command_only(ts, nvt_panel_dir_cmds[ts->panel_direction]);
+	if (ret)
+		dev_warn(dev, "panel direction %u restore failed: %d\n",
+			 ts->panel_direction, ret);
+	ret = nvt_apply_edge_grid(ts, ts->edge_deg, ts->edge_dir,
+				  ts->edge_y1, ts->edge_y2);
+	if (ret)
+		dev_warn(dev, "edge grid restore failed: %d\n", ret);
+	ret = nvt_host_command(ts, NVT_CMD_GAME_MODE,
+			       nvt_game_mode_sub(ts->game_mode));
+	if (ret)
+		dev_warn(dev, "game mode restore failed: %d\n", ret);
 	dev_info(dev,
 		 "touch start %llu complete: firmware ready, IRQ %d armed\n",
 		 ts->starts, ts->spi->irq);
