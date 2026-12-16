@@ -190,6 +190,7 @@ static int q6apm_graph_load_caihong_aw_calibration(struct q6apm_graph *graph)
 	unsigned int accepted = 0;
 	unsigned int skipped = 0;
 	unsigned int failed = 0;
+	int first_error = 0;
 	bool locked = false;
 	int ret;
 
@@ -243,7 +244,8 @@ static int q6apm_graph_load_caihong_aw_calibration(struct q6apm_graph *graph)
 		ret = q6apm_send_caihong_aw_calibration_record(
 			graph, fw->data + offset, record_size);
 		if (ret) {
-			failed++;
+			if (!failed++)
+				first_error = ret;
 			dev_err(graph->dev,
 				"Caihong Awinic calibration rejected: iid %#x param %#x size %u: %d\n",
 				param->module_instance_id, param->param_id,
@@ -258,7 +260,10 @@ static int q6apm_graph_load_caihong_aw_calibration(struct q6apm_graph *graph)
 	dev_info(graph->dev,
 		 "Awinic speaker calibration: %u accepted, %u skipped, %u rejected, %zu bytes\n",
 		 accepted, skipped, failed, fw->size);
-	ret = 0;
+	/* Split graphs may have no matching IIDs. Keep partial calibration
+	 * usable, but never report a completely rejected graph as loaded.
+	 */
+	ret = accepted ? 0 : first_error;
 
 	goto out_release;
 
