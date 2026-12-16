@@ -746,6 +746,24 @@ static int nvt_set_pen_support(struct nt36532e *ts, unsigned int status)
 	return nvt_host_command(ts, NVT_CMD_SUPPORT_PEN, status);
 }
 
+static void nvt_sync_touch(struct nt36532e *ts)
+{
+	struct input_mt *mt = ts->input->mt;
+	int i;
+
+	/* Clear the contact axes before DROP_UNUSED retires lifted slots. */
+	for (i = 0; i < mt->num_slots; i++) {
+		if (!input_mt_is_active(&mt->slots[i]) ||
+		    input_mt_is_used(mt, &mt->slots[i]))
+			continue;
+		input_mt_slot(ts->input, i);
+		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, 0);
+		input_report_abs(ts->input, ABS_MT_PRESSURE, 0);
+	}
+	input_mt_sync_frame(ts->input);
+	input_sync(ts->input);
+}
+
 static void nvt_report_touch(struct nt36532e *ts, const u8 *d)
 {
 	int i;
@@ -755,7 +773,8 @@ static void nvt_report_touch(struct nt36532e *ts, const u8 *d)
 		int pos = 1 + 6 * i;
 		int id = (d[pos] >> 3) - 1;
 		u8 state = d[pos] & 0x07;
-		u32 x, y, pressure;
+		u32 x, y;
+		u8 width;
 
 		if (id < 0 || id >= NVT_MAX_TOUCHES ||
 		    (state != 0x01 && state != 0x02))
@@ -763,29 +782,30 @@ static void nvt_report_touch(struct nt36532e *ts, const u8 *d)
 		if (ts->high_res) {
 			x = ((u32)d[pos + 1] << 8) | d[pos + 2];
 			y = ((u32)d[pos + 3] << 8) | d[pos + 4];
-			pressure = d[pos + 5] ?: 1;
+			width = d[pos + 5];
 		} else {
 			x = ((u32)d[pos + 1] << 4) | (d[pos + 3] >> 4);
 			y = ((u32)d[pos + 2] << 4) | (d[pos + 3] & 0x0f);
-			pressure = d[pos + 5];
-			if (i < 2)
-				pressure += (u32)d[i + 63] << 8;
-			pressure = clamp_val(pressure, 1, 1000);
+			width = d[pos + 4];
 		}
-		if (x >= ts->max_x || y >= ts->max_y) {
+		if (x > ts->max_x || y > ts->max_y) {
 			ts->out_of_range++;
 			continue;
 		}
+		/* Firmware includes the endpoint. Linux size properties count
+		 * positions, so clamp before applying axis inversion.
+		 */
+		x = min(x, ts->max_x - 1);
+		y = min(y, ts->max_y - 1);
 		ts->touch_contacts++;
 		input_mt_slot(ts->input, id);
 		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
 		touchscreen_report_pos(ts->input, &ts->prop, x, y, true);
-		input_report_abs(ts->input, ABS_MT_PRESSURE,
-				 min_t(u32, pressure, ts->max_pressure));
+		/* Lenovo reports contact size separately from binary pressure. */
+		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, width ?: 1);
+		input_report_abs(ts->input, ABS_MT_PRESSURE, ts->max_pressure);
 	}
-	/* DROP_UNUSED retires lifted contacts before pointer/BTN_TOUCH emulation. */
-	input_mt_sync_frame(ts->input);
-	input_sync(ts->input);
+	nvt_sync_touch(ts);
 }
 
 static void nvt_pen_detect_timeout(struct work_struct *work)
@@ -1411,6 +1431,7 @@ static int nvt_input_init(struct nt36532e *ts)
 	ts->input->id.bustype = BUS_SPI;
 	input_set_abs_params(ts->input, ABS_MT_POSITION_X, 0, ts->max_x, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0, ts->max_y, 0, 0);
+	input_set_abs_params(ts->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_PRESSURE, 0, ts->max_pressure,
 			     0, 0);
 	input_set_capability(ts->input, EV_KEY, BTN_TOUCH);
@@ -1523,8 +1544,7 @@ sleep:
 		dev_warn(&ts->spi->dev, "sleep command failed: %d\n",
 			 ts->sleep_error);
 release:
-	input_mt_sync_frame(ts->input);
-	input_sync(ts->input);
+	nvt_sync_touch(ts);
 	nvt_pen_release(ts);
 }
 
