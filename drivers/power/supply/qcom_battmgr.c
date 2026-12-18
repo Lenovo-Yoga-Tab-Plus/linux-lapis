@@ -349,6 +349,8 @@ struct qcom_battmgr {
 	int charge_behaviour;
 	bool chg_ctrl_en_valid;
 	u32 chg_ctrl_en;
+	u32 lenovo_fcc;
+	u32 lenovo_fcc_max;
 
 	struct qcom_battmgr_info info;
 	struct qcom_battmgr_status status;
@@ -1523,6 +1525,14 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		case BATT_CHG_CTRL_END_THR:
 			battmgr->info.charge_ctrl_end = le32_to_cpu(resp->intval.value);
 			break;
+		case BATT_CHG_CTRL_LIM:
+			battmgr->lenovo_fcc = le32_to_cpu(resp->intval.value);
+			qcom_battmgr_caihong_battery_property_received(
+				battmgr, property, le32_to_cpu(resp->intval.value));
+			break;
+		case BATT_CHG_CTRL_LIM_MAX:
+			battmgr->lenovo_fcc_max = le32_to_cpu(resp->intval.value);
+			break;
 		case BATT_CHG_CTRL_EN:
 			battmgr->chg_ctrl_en = le32_to_cpu(resp->intval.value);
 			battmgr->chg_ctrl_en_valid = true;
@@ -1731,11 +1741,68 @@ static int qcom_battmgr_lenovo_read_chg_en(struct qcom_battmgr *battmgr)
 	return 0;
 }
 
+/* TB520FU battery_charger reports the fast charge current in microamps.
+ * Read the firmware ceiling for each write, including after an ADSP restart.
+ */
+static int qcom_battmgr_lenovo_read_fcc(struct qcom_battmgr *battmgr, bool maximum,
+				       int *value)
+{
+	u32 *field = maximum ? &battmgr->lenovo_fcc_max : &battmgr->lenovo_fcc;
+	int property = maximum ? BATT_CHG_CTRL_LIM_MAX : BATT_CHG_CTRL_LIM;
+	int ret;
+
+	lockdep_assert_held(&battmgr->lock);
+	*field = U32_MAX;
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					    property, 0);
+	if (ret || *field > INT_MAX || (maximum && !*field))
+		return ret < 0 ? ret : -EIO;
+
+	*value = *field;
+	return 0;
+}
+
+static int qcom_battmgr_lenovo_set_fcc(struct qcom_battmgr *battmgr, int ua)
+{
+	int maximum, actual, ret;
+
+	if (ua <= 0)
+		return -EINVAL;
+
+	guard(mutex)(&battmgr->lock);
+	ret = qcom_battmgr_lenovo_read_fcc(battmgr, true, &maximum);
+	if (ret)
+		return ret;
+	if (ua > maximum)
+		return -ERANGE;
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+					    BATT_CHG_CTRL_LIM, ua);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+
+	ret = qcom_battmgr_lenovo_read_fcc(battmgr, false, &actual);
+	if (ret)
+		return ret;
+
+	return actual == ua ? 0 : -EIO;
+}
+
 static int qcom_battmgr_lenovo_behaviour_get(struct power_supply *psy,
 	const struct power_supply_ext *ext, void *data,
 	enum power_supply_property psp, union power_supply_propval *val)
 {
 	struct qcom_battmgr *battmgr = data;
+
+	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT ||
+	    psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX) {
+		bool maximum = psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX;
+
+		if (!READ_ONCE(battmgr->service_up))
+			return -EAGAIN;
+		guard(mutex)(&battmgr->lock);
+		return qcom_battmgr_lenovo_read_fcc(battmgr, maximum, &val->intval);
+	}
 
 	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
 		return -EINVAL;
@@ -1765,6 +1832,12 @@ static int qcom_battmgr_lenovo_behaviour_set(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = data;
 	u32 enable;
 	int ret;
+
+	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT) {
+		if (!READ_ONCE(battmgr->service_up))
+			return -EAGAIN;
+		return qcom_battmgr_lenovo_set_fcc(battmgr, val->intval);
+	}
 
 	if (psp != POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
 		return -EINVAL;
@@ -1798,10 +1871,13 @@ static int qcom_battmgr_lenovo_behaviour_set(struct power_supply *psy,
 static int qcom_battmgr_lenovo_behaviour_writeable(struct power_supply *psy,
 	const struct power_supply_ext *ext, void *data, enum power_supply_property psp)
 {
-	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT;
 }
 
 static const enum power_supply_property qcom_battmgr_lenovo_charge_props[] = {
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
 	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
 
