@@ -1457,6 +1457,9 @@ int ath12k_pci_power_up(struct ath12k_base *ab)
 
 	ret = ath12k_mhi_start(ab_pci);
 	if (ret) {
+		/* INIT_DONE is still clear, so power_down cannot unwind this. */
+		ath12k_pci_msi_disable(ab_pci);
+		ath12k_pci_aspm_restore(ab_pci);
 		ath12k_err(ab, "failed to start mhi: %d\n", ret);
 		return ret;
 	}
