@@ -156,6 +156,7 @@ int ath12k_core_suspend(struct ath12k_base *ab)
 	 * no error happens thus suspend_late/resume_early get called,
 	 * because it will be reinitialized in ath12k_core_resume_early().
 	 */
+	ab->resume_power_error = 0;
 	complete(&ab->restart_completed);
 
 	return 0;
@@ -191,6 +192,7 @@ int ath12k_core_resume_early(struct ath12k_base *ab)
 
 	reinit_completion(&ab->restart_completed);
 	ret = ath12k_hif_power_up(ab);
+	ab->resume_power_error = ret;
 	if (ret)
 		ath12k_warn(ab, "failed to power up hif during resume: %d\n", ret);
 
@@ -206,6 +208,10 @@ int ath12k_core_resume(struct ath12k_base *ab)
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
 		return ret;
+
+	/* A failed early power-up cannot schedule a firmware restart. */
+	if (ab->resume_power_error)
+		return ab->resume_power_error;
 
 	time_left = wait_for_completion_timeout(&ab->restart_completed,
 						ATH12K_RESET_TIMEOUT_HZ);

@@ -1113,6 +1113,7 @@ struct ath12k_base {
 	} fw;
 
 	struct completion restart_completed;
+	int resume_power_error;
 
 #ifdef CONFIG_ACPI
 
