@@ -5,131 +5,23 @@
  * Copyright (c) 2023, Linaro Limited
  */
 
-#include <linux/clk-provider.h>
+#include <linux/clk/qcom.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 
 #include <dt-bindings/clock/qcom,sm8650-tcsr.h>
 
-#include "clk-branch.h"
-#include "clk-regmap.h"
-#include "common.h"
-#include "reset.h"
-
-enum {
-	DT_BI_TCXO_PAD,
+static const struct qcom_clk_ref_desc ufs_ref = {
+	.name = "tcsr_ufs_clkref_en",
+	.offset = 0x31110,
 };
 
-static struct clk_branch tcsr_pcie_0_clkref_en = {
-	.halt_reg = 0x31100,
-	.halt_check = BRANCH_HALT_DELAY,
-	.clkr = {
-		.enable_reg = 0x31100,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "tcsr_pcie_0_clkref_en",
-			.parent_data = &(const struct clk_parent_data){
-				.index = DT_BI_TCXO_PAD,
-			},
-			.num_parents = 1,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch tcsr_pcie_1_clkref_en = {
-	.halt_reg = 0x31114,
-	.halt_check = BRANCH_HALT_DELAY,
-	.clkr = {
-		.enable_reg = 0x31114,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "tcsr_pcie_1_clkref_en",
-			.parent_data = &(const struct clk_parent_data){
-				.index = DT_BI_TCXO_PAD,
-			},
-			.num_parents = 1,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch tcsr_ufs_clkref_en = {
-	.halt_reg = 0x31110,
-	.halt_check = BRANCH_HALT_DELAY,
-	.clkr = {
-		.enable_reg = 0x31110,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "tcsr_ufs_clkref_en",
-			.parent_data = &(const struct clk_parent_data){
-				.index = DT_BI_TCXO_PAD,
-			},
-			.num_parents = 1,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch tcsr_ufs_pad_clkref_en = {
-	.halt_reg = 0x31104,
-	.halt_check = BRANCH_HALT_DELAY,
-	.clkr = {
-		.enable_reg = 0x31104,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "tcsr_ufs_pad_clkref_en",
-			.parent_data = &(const struct clk_parent_data){
-				.index = DT_BI_TCXO_PAD,
-			},
-			.num_parents = 1,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch tcsr_usb2_clkref_en = {
-	.halt_reg = 0x31118,
-	.halt_check = BRANCH_HALT_DELAY,
-	.clkr = {
-		.enable_reg = 0x31118,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "tcsr_usb2_clkref_en",
-			.parent_data = &(const struct clk_parent_data){
-				.index = DT_BI_TCXO_PAD,
-			},
-			.num_parents = 1,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_branch tcsr_usb3_clkref_en = {
-	.halt_reg = 0x31108,
-	.halt_check = BRANCH_HALT_DELAY,
-	.clkr = {
-		.enable_reg = 0x31108,
-		.enable_mask = BIT(0),
-		.hw.init = &(struct clk_init_data){
-			.name = "tcsr_usb3_clkref_en",
-			.parent_data = &(const struct clk_parent_data){
-				.index = DT_BI_TCXO_PAD,
-			},
-			.num_parents = 1,
-			.ops = &clk_branch2_ops,
-		},
-	},
-};
-
-static struct clk_regmap *tcsr_cc_sm8650_clocks[] = {
-	[TCSR_PCIE_0_CLKREF_EN] = &tcsr_pcie_0_clkref_en.clkr,
-	[TCSR_PCIE_1_CLKREF_EN] = &tcsr_pcie_1_clkref_en.clkr,
-	[TCSR_UFS_CLKREF_EN] = &tcsr_ufs_clkref_en.clkr,
-	[TCSR_UFS_PAD_CLKREF_EN] = &tcsr_ufs_pad_clkref_en.clkr,
-	[TCSR_USB2_CLKREF_EN] = &tcsr_usb2_clkref_en.clkr,
-	[TCSR_USB3_CLKREF_EN] = &tcsr_usb3_clkref_en.clkr,
+static const struct qcom_clk_ref_desc ufs_pad = {
+	.name = "tcsr_ufs_pad_clkref_en",
+	.offset = 0x31104,
 };
 
 static const struct regmap_config tcsr_cc_sm8650_regmap_config = {
@@ -138,12 +30,6 @@ static const struct regmap_config tcsr_cc_sm8650_regmap_config = {
 	.val_bits = 32,
 	.max_register = 0x3b000,
 	.fast_io = true,
-};
-
-static const struct qcom_cc_desc tcsr_cc_sm8650_desc = {
-	.config = &tcsr_cc_sm8650_regmap_config,
-	.clks = tcsr_cc_sm8650_clocks,
-	.num_clks = ARRAY_SIZE(tcsr_cc_sm8650_clocks),
 };
 
 static const struct of_device_id tcsr_cc_sm8650_match_table[] = {
@@ -155,14 +41,47 @@ MODULE_DEVICE_TABLE(of, tcsr_cc_sm8650_match_table);
 
 static int tcsr_cc_sm8650_probe(struct platform_device *pdev)
 {
+	struct qcom_clk_ref_desc ref = ufs_ref, pad = ufs_pad;
+	const struct qcom_clk_ref_desc *clks[] = {
+		[TCSR_PCIE_0_CLKREF_EN] = &(const struct qcom_clk_ref_desc) {
+			.name = "tcsr_pcie_0_clkref_en", .offset = 0x31100,
+		},
+		[TCSR_PCIE_1_CLKREF_EN] = &(const struct qcom_clk_ref_desc) {
+			.name = "tcsr_pcie_1_clkref_en", .offset = 0x31114,
+		},
+		[TCSR_UFS_CLKREF_EN] = &ref,
+		[TCSR_UFS_PAD_CLKREF_EN] = &pad,
+		[TCSR_USB2_CLKREF_EN] = &(const struct qcom_clk_ref_desc) {
+			.name = "tcsr_usb2_clkref_en", .offset = 0x31118,
+		},
+		[TCSR_USB3_CLKREF_EN] = &(const struct qcom_clk_ref_desc) {
+			.name = "tcsr_usb3_clkref_en", .offset = 0x31108,
+		},
+	};
+	static const char * const ref_supplies[] = { "vdda-ufs-qref" };
+	static const char * const pad_supplies[] = { "vddp-ufs-ref-clk" };
+	static const unsigned int ref_loads[] = { 64500 };
+	static const unsigned int pad_loads[] = { 100 };
+
 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,milos-tcsr")) {
-		tcsr_ufs_clkref_en.halt_reg = 0x31118;
-		tcsr_ufs_clkref_en.clkr.enable_reg = 0x31118;
-		tcsr_cc_sm8650_clocks[TCSR_USB2_CLKREF_EN] = NULL;
-		tcsr_cc_sm8650_clocks[TCSR_USB3_CLKREF_EN] = NULL;
+		ref.offset = 0x31118;
+		clks[TCSR_USB2_CLKREF_EN] = NULL;
+		clks[TCSR_USB3_CLKREF_EN] = NULL;
+	} else {
+		if (device_property_present(&pdev->dev, "vdda-ufs-qref-supply")) {
+			ref.regulator_names = ref_supplies;
+			ref.regulator_loads = ref_loads;
+			ref.num_regulators = ARRAY_SIZE(ref_supplies);
+		}
+		if (device_property_present(&pdev->dev, "vddp-ufs-ref-clk-supply")) {
+			pad.regulator_names = pad_supplies;
+			pad.regulator_loads = pad_loads;
+			pad.num_regulators = ARRAY_SIZE(pad_supplies);
+		}
 	}
 
-	return qcom_cc_probe(pdev, &tcsr_cc_sm8650_desc);
+	return qcom_clk_ref_probe(pdev, &tcsr_cc_sm8650_regmap_config,
+				  clks, ARRAY_SIZE(clks));
 }
 
 static struct platform_driver tcsr_cc_sm8650_driver = {
