@@ -48,6 +48,12 @@ properties:
     items:
       - description: TCXO pad clock
 
+  vdda-ufs-qref-supply:
+    description: Analog supply for the UFS PHY reference clock
+
+  vddp-ufs-ref-clk-supply:
+    description: Supply for the UFS device reference clock pad
+
   reg:
     maxItems: 1
 
