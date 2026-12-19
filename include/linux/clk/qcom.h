@@ -21,12 +21,14 @@ struct regulator_bulk_data;
  * @name: clock name exposed to the common clock framework
  * @offset: clkref_en register offset from the block base
  * @regulator_names: optional supply names enabled while preparing the clock
+ * @regulator_loads: optional per-supply loads in microamps, in name order
  * @num_regulators: number of entries in @regulator_names
  */
 struct qcom_clk_ref_desc {
 	const char *name;
 	u32 offset;
 	const char * const *regulator_names;
+	const unsigned int *regulator_loads;
 	unsigned int num_regulators;
 };
 

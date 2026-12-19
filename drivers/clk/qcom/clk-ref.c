@@ -129,9 +129,13 @@ static int qcom_clk_ref_register(struct device *dev, struct regmap *regmap,
 			if (!clk_ref->regulators)
 				return -ENOMEM;
 
-			for (i = 0; i < clk_ref->desc.num_regulators; i++)
+			for (i = 0; i < clk_ref->desc.num_regulators; i++) {
 				clk_ref->regulators[i].supply =
 					clk_ref->desc.regulator_names[i];
+				if (desc->regulator_loads)
+					clk_ref->regulators[i].init_load_uA =
+						desc->regulator_loads[i];
+			}
 
 			ret = devm_regulator_bulk_get(dev, clk_ref->desc.num_regulators,
 						      clk_ref->regulators);
