@@ -913,17 +913,35 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
 	arm_smmu_rpm_put(smmu);
 }
 
+static bool arm_smmu_needs_early_context(struct device *dev)
+{
+	struct iommu_resv_region *region;
+	LIST_HEAD(regions);
+	bool direct = false;
+
+	if (!of_property_present(dev->of_node, "memory-region"))
+		return false;
+
+	iommu_get_resv_regions(dev, &regions);
+	list_for_each_entry(region, &regions, list) {
+		if (region->type == IOMMU_RESV_DIRECT ||
+		    region->type == IOMMU_RESV_DIRECT_RELAXABLE) {
+			direct = true;
+			break;
+		}
+	}
+	iommu_put_resv_regions(dev, &regions);
+
+	return direct;
+}
+
 static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 {
 	struct arm_smmu_domain *smmu_domain;
 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
 	struct arm_smmu_device *smmu = cfg->smmu;
+	int ret;
 
-	/*
-	 * Allocate the domain and initialise some of its data structures.
-	 * We can't really do anything meaningful until we've added a
-	 * master.
-	 */
 	smmu_domain = kzalloc_obj(*smmu_domain);
 	if (!smmu_domain)
 		return NULL;
@@ -932,7 +950,28 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 	spin_lock_init(&smmu_domain->cb_lock);
 	smmu_domain->domain.pgsize_bitmap = smmu->pgsize_bitmap;
 
+	/*
+	 * The core maps firmware buffers before attaching the device.
+	 * Waiting for attach creates a window where live scanout targets
+	 * an empty page table. Keep deferred setup for other clients that
+	 * configure page table quirks after allocation.
+	 */
+	if (arm_smmu_needs_early_context(dev)) {
+		ret = arm_smmu_rpm_get(smmu);
+		if (ret < 0)
+			goto err_free;
+
+		ret = arm_smmu_init_domain_context(smmu_domain, smmu, dev);
+		arm_smmu_rpm_put(smmu);
+		if (ret)
+			goto err_free;
+	}
+
 	return &smmu_domain->domain;
+
+err_free:
+	kfree(smmu_domain);
+	return ERR_PTR(ret);
 }
 
 static void arm_smmu_domain_free(struct iommu_domain *domain)
