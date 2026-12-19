@@ -1109,16 +1109,16 @@
 		/*
 		 * Bootloader splash carveout from dtbo_37.dts fragment@73:
 		 * reg = <0x0 0xd5100000 0x0 0x2b00000>;
-		 * Keep reserved while testing simple-framebuffer; can be dropped once
-		 * full DPU/NT36532 KMS takes over scanout cleanly.
-		 */
-		/*
+		 * The display controller keeps fetching this buffer while the
+		 * SMMU takes over and before the DRM driver starts scanout.
+		 *
 		 * ABL looks this up by the exact path /reserved-memory/splash_region
 		 * and powers the panel down before jumping to Linux if it is absent.
 		 */
 		cont_splash_mem: splash_region {
 			label = "cont_splash_region";
 			reg = <0x0 0xd5100000 0x0 0x2b00000>;
+			iommu-addresses = <&mdss 0 0xd5100000 0 0x2b00000>;
 			no-map;
 		};
 
@@ -2127,6 +2127,7 @@
 };
 
 &mdss {
+	memory-region = <&cont_splash_mem>;
 	status = "okay";
 };
 
