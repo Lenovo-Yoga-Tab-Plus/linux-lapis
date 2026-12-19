@@ -1342,8 +1342,7 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 			else
 				info->mem_map_handle = rsp->mem_map_handle;
 		} else {
-			dev_err(dev, "Error (%d) Processing 0x%08x cmd\n", result->status,
-				result->opcode);
+			dev_err(dev, "No graph %#x for shared memory map\n", graph_id);
 		}
 
 		wake_up(&apm->wait);
