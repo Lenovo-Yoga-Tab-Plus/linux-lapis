@@ -89,3 +89,13 @@ Description:
 		epoch by default, or if there's a leading +, seconds in the
 		future, or if there is a leading +=, seconds ahead of the
 		current alarm.
+
+What:		/sys/class/rtc/rtcN/raw_seconds
+Date:		December 2026
+Contact:	linux-rtc@vger.kernel.org
+Description:
+		Read-only unsigned 32-bit seconds counter on Qualcomm PM8xxx
+		RTCs using a UEFI offset. This excludes the Unix epoch offset
+		and lets userspace restore time from a trusted counter sample
+		when firmware loses the offset. The counter can reset on power
+		loss and must not be interpreted as a wall clock.

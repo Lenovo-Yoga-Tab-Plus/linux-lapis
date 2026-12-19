@@ -240,6 +240,28 @@ static int pm8xxx_rtc_read_raw(struct pm8xxx_rtc *rtc_dd, u32 *secs)
 	return 0;
 }
 
+/* A volatile EFI variable store loses the epoch, but the PMIC keeps ticking. */
+static ssize_t raw_seconds_show(struct device *dev, struct device_attribute *attr,
+				char *buf)
+{
+	struct pm8xxx_rtc *rtc_dd = dev_get_drvdata(dev->parent);
+	u32 secs;
+	int rc;
+
+	rc = pm8xxx_rtc_read_raw(rtc_dd, &secs);
+	if (rc)
+		return rc;
+
+	return sysfs_emit(buf, "%u\n", secs);
+}
+static DEVICE_ATTR_RO(raw_seconds);
+
+static struct attribute *pm8xxx_counter_attrs[] = {
+	&dev_attr_raw_seconds.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(pm8xxx_counter);
+
 static int pm8xxx_rtc_update_offset(struct pm8xxx_rtc *rtc_dd, u32 secs)
 {
 	u32 raw_secs;
@@ -676,6 +698,12 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 		devm_device_init_wakeup(&pdev->dev);
 	} else {
 		clear_bit(RTC_FEATURE_ALARM, rtc_dd->rtc->features);
+	}
+
+	if (rtc_dd->use_uefi) {
+		rc = rtc_add_groups(rtc_dd->rtc, pm8xxx_counter_groups);
+		if (rc)
+			return rc;
 	}
 
 	return devm_rtc_register_device(rtc_dd->rtc);
