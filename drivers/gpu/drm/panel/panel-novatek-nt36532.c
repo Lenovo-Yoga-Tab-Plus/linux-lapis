@@ -1346,12 +1346,13 @@ void nt36532_connector_init(struct drm_panel *panel,
 	if (!drm_mode_create_dp_colorspace_property(connector,
 						    BIT(DRM_MODE_COLORIMETRY_BT2020_RGB)))
 		drm_connector_attach_colorspace_property(connector);
-	if (ctx->panel_info->stage_120_after_kickoff) {
-		drm_connector_attach_vrr_capable_property(connector);
-		drm_connector_set_vrr_capable_property(connector, true);
-		connector->display_info.monitor_range.min_vfreq = 48;
-		connector->display_info.monitor_range.max_vfreq = 144;
-	}
+	/*
+	 * Do not advertise hardware Continuous AVR (vrr_capable) on the
+	 * NT36532E in-cell TDDI panel. Stock Lenovo DTBO omits QSYNC/AVR
+	 * because arbitrary VFP stretching interrupts the internal TDDI
+	 * touch scan and trips the 0xfd touch watchdog. Adaptive refresh
+	 * on this panel uses stock discrete DFPS modes (144/120/90/60/30 Hz).
+	 */
 	ctx->hdr_props = true;
 	dev_info(dev->dev,
 		 "NT36532 HDR: 673 cd/m2 peak, 400 cd/m2 avg, DCI-P3, PQ + SDR gamma\n");
@@ -1361,42 +1362,10 @@ EXPORT_SYMBOL_GPL(nt36532_connector_init);
 unsigned int nt36532_vrr_min_fps(struct drm_panel *panel,
 				 const struct drm_display_mode *mode)
 {
-	struct nt36532 *ctx;
-	const struct nt36532_panel_mode *pmode;
-	int index;
-	unsigned int hz;
-
-	if (IS_ERR_OR_NULL(panel) || panel->funcs != &nt36532_panel_funcs ||
-	    !mode)
-		return 0;
-
-	ctx = to_nt36532(panel);
-	if (!ctx->panel_info->stage_120_after_kickoff)
-		return 0;
-
-	/* Keep fixed refresh while stylus is active for low-latency pen scan. */
-	if (READ_ONCE(ctx->pen_present))
-		return 0;
-
-	index = nt36532_find_mode(ctx, mode);
-	if (index < 0)
-		return 0;
-
-	pmode = &ctx->panel_info->modes[index];
-	hz = drm_mode_vrefresh(mode);
-
 	/*
-	 * Stay strictly inside each page's stock VFP-extension envelope:
-	 * - Page 0x91 (HFP 139, 120/60/30 Hz): continuous VRR down to 48 Hz
-	 *   (well within stock 30 Hz VFP, avoids IPS 30 Hz polarity flicker).
-	 * - Page 0x80 (HFP 37, 144/90 Hz): continuous VRR down to 90 Hz
-	 *   (exact stock 90 Hz VFP limit = 3280 lines).
+	 * Continuous DPU AVR is incompatible with NT36532E in-cell TDDI
+	 * touch scanning; discrete DFPS modes are used instead.
 	 */
-	if (pmode->refresh_b2 == 0x91 && hz > 48)
-		return 48;
-	if (pmode->refresh_b2 == 0x80 && hz > 90)
-		return 90;
-
 	return 0;
 }
 EXPORT_SYMBOL_GPL(nt36532_vrr_min_fps);
