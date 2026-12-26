@@ -104,6 +104,8 @@ struct nt36532e {
 	bool pen_hit_valid;
 	u8 active_hdr[16];
 	u64 irq_count, event_reads, touch_frames, touch_contacts;
+	u64 watchdog_resets;
+	u8 watchdog_reports;
 	u64 spi_errors, checksum_errors, out_of_range, boot_events;
 	u64 pen_packets, pen_reports, pen_checksum_errors, pen_out_of_range;
 	u64 pen_unknown_formats;
@@ -891,12 +893,57 @@ static bool nvt_stylus_state(struct nt36532e *ts, const u8 *d)
 	return true;
 }
 
+static bool nvt_pause_events(struct nt36532e *ts)
+{
+	ts->watchdog_reports = 0;
+	ts->pen_wants_rate = false;
+	ts->pen_detect_pending = false;
+	cancel_delayed_work(&ts->pen_detect_work);
+	if (!ts->irq_enabled)
+		return false;
+	/* A pending IRQ thread takes the mutex and sees irq_enabled=false. */
+	disable_irq_nosync(ts->spi->irq);
+	ts->irq_enabled = false;
+	ts->pen_vibrator = -1;
+	ts->stops++;
+	return true;
+}
+
+/* Lenovo's NT36xxx watchdog reports six bytes, each either FD or FE. */
+static bool nvt_watchdog_report(const u8 *d)
+{
+	int i;
+
+	for (i = 1; i <= 6; i++)
+		if (d[i] != 0xfd && d[i] != 0xfe)
+			return false;
+	return true;
+}
+
 static void nvt_process_event(struct nt36532e *ts)
 {
 	const u8 *d = ts->last_event;
 
-	if (nvt_read_event(ts))
+	if (nvt_read_event(ts)) {
+		ts->watchdog_reports = 0;
 		return;
+	}
+	if (nvt_watchdog_report(d)) {
+		/* Match the vendor threshold. Never decode fault data as pen input. */
+		if (++ts->watchdog_reports <= 10)
+			return;
+		ts->watchdog_resets++;
+		dev_warn_ratelimited(&ts->spi->dev,
+				     "touch watchdog (%02x), reloading firmware\n", d[1]);
+		nvt_pause_events(ts);
+		nvt_sync_touch(ts);
+		nvt_pen_release(ts);
+		/* Reuse the panel/suspend checks and restore all scan settings. */
+		schedule_work(&ts->resume_work);
+		schedule_work(&ts->pen_rate_work);
+		return;
+	}
+	ts->watchdog_reports = 0;
 	if (d[1] == 0x77 && d[2] == 0x77 && d[3] == 0x77 && d[4] == 0x77 &&
 	    d[5] == 0x77 && d[6] == 0x77) {
 		ts->boot_events++;
@@ -1002,14 +1049,14 @@ static ssize_t touch_stats_show(struct device *dev,
 		"checksum_errors=%llu out_of_range=%llu boot_events=%llu "
 		"last_error=%d enabled=%u fw=%02x protocol=%02x high_res=%u "
 		"panel_ready=%u suspended=%u starts=%llu start_failures=%llu "
-		"stops=%llu start_error=%d sleep_error=%d\n",
+		"stops=%llu start_error=%d sleep_error=%d watchdog_resets=%llu\n",
 		ts->irq_count, ts->event_reads, ts->touch_frames,
 		ts->touch_contacts, ts->spi_errors, ts->checksum_errors,
 		ts->out_of_range, ts->boot_events, ts->last_error,
 		ts->irq_enabled, ts->fw_version, ts->event_protocol,
 		ts->high_res, ts->panel_ready, ts->suspended, ts->starts,
 		ts->start_failures, ts->stops, ts->start_error,
-		ts->sleep_error);
+		ts->sleep_error, ts->watchdog_resets);
 	mutex_unlock(&ts->lock);
 	return len;
 }
@@ -1504,16 +1551,8 @@ static void nvt_stop_events(struct nt36532e *ts, bool allow_wake)
 {
 	const u32 host_cmd = NVT_EVENT_BUF_ADDR | NVT_EVENT_HOST_CMD;
 
-	ts->pen_wants_rate = false;
-	ts->pen_detect_pending = false;
-	cancel_delayed_work(&ts->pen_detect_work);
-	if (!ts->irq_enabled)
+	if (!nvt_pause_events(ts))
 		return;
-	/* A pending IRQ thread takes the mutex and sees irq_enabled=false. */
-	disable_irq_nosync(ts->spi->irq);
-	ts->irq_enabled = false;
-	ts->pen_vibrator = -1;
-	ts->stops++;
 	if (allow_wake && ts->panel_follower.panel && device_may_wakeup(&ts->spi->dev) &&
 	    !irq_set_irq_type(ts->spi->irq, IRQ_TYPE_EDGE_RISING)) {
 		if (enable_irq_wake(ts->spi->irq)) {
