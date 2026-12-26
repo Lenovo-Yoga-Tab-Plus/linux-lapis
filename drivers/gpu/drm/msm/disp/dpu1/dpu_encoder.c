@@ -17,6 +17,7 @@
 #include <drm/drm_file.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_vblank.h>
 
 #include "msm_drv.h"
 #include "dpu_kms.h"
@@ -1151,6 +1152,101 @@ void dpu_encoder_cleanup_wb_job(struct drm_encoder *drm_enc,
 	}
 }
 
+static void _dpu_encoder_disable_avr_sync(struct dpu_encoder_virt *dpu_enc)
+{
+	struct drm_encoder *drm_enc = &dpu_enc->base;
+	struct drm_crtc *crtc = drm_enc->crtc;
+	struct dpu_encoder_phys *master = dpu_enc->cur_master;
+	struct dpu_hw_ctl *master_ctl;
+	bool had_avr = false;
+	bool vblank_got = false;
+	unsigned int min_fps = 0;
+	unsigned int timeout_ms;
+	unsigned long lock_flags;
+	int i, ret;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (phys && (phys->avr_enabled || phys->avr_disable_pending)) {
+			had_avr = true;
+			if (phys->avr_min_fps &&
+			    (!min_fps || phys->avr_min_fps < min_fps))
+				min_fps = phys->avr_min_fps;
+		}
+	}
+
+	if (!had_avr || !master || !master->hw_ctl)
+		return;
+
+	master_ctl = master->hw_ctl;
+	if (crtc && drm_crtc_vblank_get(crtc) == 0)
+		vblank_got = true;
+
+	if (master_ctl->ops.clear_pending_flush)
+		master_ctl->ops.clear_pending_flush(master_ctl);
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (!phys || !phys->hw_intf)
+			continue;
+
+		if (phys->hw_intf->ops.avr_ctrl) {
+			spin_lock_irqsave(phys->enc_spinlock, lock_flags);
+			phys->hw_intf->ops.avr_ctrl(phys->hw_intf, false);
+			spin_unlock_irqrestore(phys->enc_spinlock, lock_flags);
+		}
+
+		if (phys->hw_ctl && phys->hw_ctl->ops.update_pending_flush_intf &&
+		    (phys == master || phys->hw_ctl == master_ctl))
+			phys->hw_ctl->ops.update_pending_flush_intf(
+				phys->hw_ctl, phys->hw_intf->idx);
+
+		phys->avr_enabled = false;
+		phys->avr_disable_pending = true;
+	}
+
+	if (master_ctl->ops.trigger_flush)
+		master_ctl->ops.trigger_flush(master_ctl);
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (!phys || !phys->hw_intf || !phys->hw_intf->ops.avr_trigger)
+			continue;
+		spin_lock_irqsave(phys->enc_spinlock, lock_flags);
+		phys->hw_intf->ops.avr_trigger(phys->hw_intf);
+		spin_unlock_irqrestore(phys->enc_spinlock, lock_flags);
+	}
+
+	timeout_ms = min_fps ?
+		max_t(unsigned int, 100, (2000U / min_fps) + 20U) : 100;
+	if (master_ctl->ops.get_flush_register) {
+		ret = wait_event_timeout(master->pending_kickoff_wq,
+			master_ctl->ops.get_flush_register(master_ctl) == 0,
+			msecs_to_jiffies(timeout_ms));
+		if (ret <= 0)
+			DPU_ERROR_ENC(dpu_enc, "avr disable flush timeout: %x\n",
+				      master_ctl->ops.get_flush_register(master_ctl));
+	}
+
+	if (master_ctl->ops.clear_pending_flush)
+		master_ctl->ops.clear_pending_flush(master_ctl);
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (phys)
+			phys->avr_disable_pending = false;
+	}
+
+	msm_dsi_manager_setup_avr(drm_enc, false);
+
+	if (vblank_got)
+		drm_crtc_vblank_put(crtc);
+}
+
 static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 					     struct drm_crtc_state *crtc_state,
 					     struct drm_connector_state *conn_state)
@@ -1276,6 +1372,9 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 		if (phys->ops.atomic_mode_set)
 			phys->ops.atomic_mode_set(phys, crtc_state, conn_state);
 	}
+
+	if (seamless)
+		_dpu_encoder_disable_avr_sync(dpu_enc);
 
 	dpu_enc->seamless_mode_switch = seamless;
 }

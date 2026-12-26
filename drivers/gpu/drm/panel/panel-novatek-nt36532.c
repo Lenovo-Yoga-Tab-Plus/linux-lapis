@@ -1374,6 +1374,10 @@ unsigned int nt36532_vrr_min_fps(struct drm_panel *panel,
 	if (!ctx->panel_info->stage_120_after_kickoff)
 		return 0;
 
+	/* Keep fixed refresh while stylus is active for low-latency pen scan. */
+	if (READ_ONCE(ctx->pen_present))
+		return 0;
+
 	index = nt36532_find_mode(ctx, mode);
 	if (index < 0)
 		return 0;

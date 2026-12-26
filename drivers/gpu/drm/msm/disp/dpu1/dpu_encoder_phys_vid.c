@@ -539,7 +539,17 @@ static void dpu_encoder_phys_vid_enable(struct dpu_encoder_phys *phys_enc)
 	dpu_encoder_helper_phys_setup_cdm(phys_enc, fmt, CDM_CDWN_OUTPUT_HDMI);
 
 	dpu_encoder_phys_vid_setup_timing_engine(phys_enc);
-	dpu_encoder_phys_vid_update_avr(phys_enc, true);
+	if (phys_enc->enable_state == DPU_ENC_DISABLED) {
+		phys_enc->avr_skip_kickoff = false;
+		dpu_encoder_phys_vid_update_avr(phys_enc, true);
+	} else {
+		/*
+		 * Seamless mode switch: AVR was disarmed before the DSI porch
+		 * switch. Keep AVR off for this timing flush; the next frame's
+		 * prepare_for_kickoff() will re-enable it cleanly if wanted.
+		 */
+		phys_enc->avr_skip_kickoff = true;
+	}
 
 	/*
 	 * For single flush cases (dual-ctl or pp-split), skip setting the
@@ -652,7 +662,10 @@ static void dpu_encoder_phys_vid_prepare_for_kickoff(
 
 	drm_enc = phys_enc->parent;
 
-	dpu_encoder_phys_vid_update_avr(phys_enc, false);
+	if (phys_enc->avr_skip_kickoff)
+		phys_enc->avr_skip_kickoff = false;
+	else
+		dpu_encoder_phys_vid_update_avr(phys_enc, false);
 
 	ctl = phys_enc->hw_ctl;
 	if (!ctl->ops.wait_reset_status)
@@ -758,6 +771,7 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 		if (dpu_encoder_phys_vid_is_master(phys_enc))
 			msm_dsi_manager_setup_avr(phys_enc->parent, false);
 	}
+	phys_enc->avr_skip_kickoff = false;
 
 	dpu_encoder_helper_phys_cleanup(phys_enc);
 	phys_enc->enable_state = DPU_ENC_DISABLED;
