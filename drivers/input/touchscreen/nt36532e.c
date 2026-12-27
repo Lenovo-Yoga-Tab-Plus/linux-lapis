@@ -933,6 +933,7 @@ static void nvt_process_event(struct nt36532e *ts)
 		if (++ts->watchdog_reports <= 10)
 			return;
 		ts->watchdog_resets++;
+		nt36532_touch_watchdog(ts->panel_follower.panel);
 		dev_warn_ratelimited(&ts->spi->dev,
 				     "touch watchdog (%02x), reloading firmware\n", d[1]);
 		nvt_pause_events(ts);

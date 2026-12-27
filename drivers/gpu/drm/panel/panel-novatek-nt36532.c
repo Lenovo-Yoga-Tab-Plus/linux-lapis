@@ -58,6 +58,8 @@ struct nt36532 {
 	bool backlight_pending;
 	struct delayed_work pen_work;
 	bool pen_present;
+	bool avr_fault;
+	bool avr_fault_reported;
 	struct mipi_dsi_device *dsi[2];
 	const struct panel_info *panel_info;
 	struct drm_dsc_config dsc;
@@ -611,7 +613,19 @@ static void lapis_edid_checksum(u8 *block)
 	block[EDID_LENGTH - 1] = -sum;
 }
 
-static void lapis_build_edid(u8 *edid)
+/* Stock only validates discrete DFPS. Continuous timing is a boot-only trial. */
+static bool native_vrr;
+module_param(native_vrr, bool, 0444);
+MODULE_PARM_DESC(native_vrr, "Trial Tianma continuous AVR on the 144 Hz page");
+static const struct panel_info lapis_tianma_panel_info;
+
+static bool lapis_avr_allowed(struct nt36532 *ctx)
+{
+	return native_vrr && ctx->panel_info == &lapis_tianma_panel_info &&
+	       !READ_ONCE(ctx->avr_fault);
+}
+
+static void lapis_build_edid(u8 *edid, bool avr)
 {
 	static const u8 header[8] = {
 		0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00
@@ -672,12 +686,12 @@ static void lapis_build_edid(u8 *edid)
 	edid[57] = 0xfc;
 	memcpy(&edid[59], name, sizeof(name));
 	/*
-	 * EDID 1.4 Display Range Limits (0xfd): 48-144 Hz V, 30-300 kHz H
+	 * EDID 1.4 Display Range Limits (0xfd): 120-144 Hz V on trial, 30-300 kHz H
 	 * (byte 76 bit 3 = +255 kHz max H offset), 940 MHz max pixel clock.
 	 */
 	edid[75] = 0xfd;
 	edid[76] = 0x08;
-	edid[77] = 48;
+	edid[77] = avr ? 120 : 48;
 	edid[78] = 144;
 	edid[79] = 30;
 	edid[80] = 45;
@@ -727,7 +741,7 @@ static void lapis_publish_hdr(struct nt36532 *ctx, struct drm_connector *connect
 	if (ctx->dsc.bits_per_component < 10)
 		return;
 
-	lapis_build_edid(raw);
+	lapis_build_edid(raw, lapis_avr_allowed(ctx));
 	drm_edid = drm_edid_alloc(raw, sizeof(raw));
 	if (!drm_edid)
 		return;
@@ -1081,13 +1095,18 @@ retry:
 		goto out;
 	}
 
-	if (!ctx->prepared || !crtc_state->active ||
-	    !nt36532_hw_needs_update(ctx, crtc))
+	if (!ctx->prepared || !crtc_state->active)
 		goto out;
 
-	crtc_state->mode_changed = true;
+	if (nt36532_hw_needs_update(ctx, crtc))
+		crtc_state->mode_changed = true;
+	if (READ_ONCE(ctx->avr_fault) && crtc_state->vrr_enabled)
+		crtc_state->vrr_enabled = false;
+	else if (!crtc_state->mode_changed)
+		goto out;
+
 	ret = drm_atomic_commit(state);
-	if (!ret)
+	if (!ret && crtc_state->mode_changed)
 		dev_info(&ctx->dsi[0]->dev, "pen %s, link timing %s\n",
 			 present ? "near" : "away",
 			 present ? "120 Hz" : "restored");
@@ -1121,6 +1140,11 @@ static void nt36532_pen_work(struct work_struct *work)
 	mutex_unlock(&ctx->lock);
 
 	ret = nt36532_kick_modeset(ctx);
+	if (READ_ONCE(ctx->avr_fault) && !ctx->avr_fault_reported && ctx->connector) {
+		ctx->avr_fault_reported = true;
+		drm_connector_set_vrr_capable_property(ctx->connector, false);
+		drm_kms_helper_connector_hotplug_event(ctx->connector);
+	}
 	if (ret)
 		dev_err(&ctx->dsi[0]->dev, "pen timing update failed: %d\n", ret);
 }
@@ -1346,13 +1370,10 @@ void nt36532_connector_init(struct drm_panel *panel,
 	if (!drm_mode_create_dp_colorspace_property(connector,
 						    BIT(DRM_MODE_COLORIMETRY_BT2020_RGB)))
 		drm_connector_attach_colorspace_property(connector);
-	/*
-	 * Do not advertise hardware Continuous AVR (vrr_capable) on the
-	 * NT36532E in-cell TDDI panel. Stock Lenovo DTBO omits QSYNC/AVR
-	 * because arbitrary VFP stretching interrupts the internal TDDI
-	 * touch scan and trips the 0xfd touch watchdog. Adaptive refresh
-	 * on this panel uses stock discrete DFPS modes (144/120/90/60/30 Hz).
-	 */
+	if (lapis_avr_allowed(ctx)) {
+		drm_connector_attach_vrr_capable_property(connector);
+		drm_connector_set_vrr_capable_property(connector, true);
+	}
 	ctx->hdr_props = true;
 	dev_info(dev->dev,
 		 "NT36532 HDR: 673 cd/m2 peak, 400 cd/m2 avg, DCI-P3, PQ + SDR gamma\n");
@@ -1362,13 +1383,43 @@ EXPORT_SYMBOL_GPL(nt36532_connector_init);
 unsigned int nt36532_vrr_min_fps(struct drm_panel *panel,
 				 const struct drm_display_mode *mode)
 {
-	/*
-	 * Continuous DPU AVR is incompatible with NT36532E in-cell TDDI
-	 * touch scanning; discrete DFPS modes are used instead.
-	 */
-	return 0;
+	struct nt36532 *ctx;
+	int index;
+
+	if (IS_ERR_OR_NULL(panel) || panel->funcs != &nt36532_panel_funcs || !mode)
+		return 0;
+
+	ctx = to_nt36532(panel);
+	if (!lapis_avr_allowed(ctx) || READ_ONCE(ctx->pen_present))
+		return 0;
+
+	/* Cap VFP extension at 410 lines. Never enter AVR on the pen page. */
+	index = nt36532_find_mode(ctx, mode);
+	if (index < 0 || ctx->panel_info->modes[index].refresh_b2 != 0x80 ||
+	    drm_mode_vrefresh(mode) != 144)
+		return 0;
+
+	return 120;
 }
 EXPORT_SYMBOL_GPL(nt36532_vrr_min_fps);
+
+/* Called under the input lock. Defer all KMS work to the panel worker. */
+void nt36532_touch_watchdog(struct drm_panel *panel)
+{
+	struct nt36532 *ctx;
+
+	if (IS_ERR_OR_NULL(panel) || panel->funcs != &nt36532_panel_funcs)
+		return;
+
+	ctx = to_nt36532(panel);
+	if (!lapis_avr_allowed(ctx))
+		return;
+
+	WRITE_ONCE(ctx->avr_fault, true);
+	dev_warn(&ctx->dsi[0]->dev, "touch watchdog: disabling AVR until reboot\n");
+	mod_delayed_work(system_wq, &ctx->pen_work, 0);
+}
+EXPORT_SYMBOL_GPL(nt36532_touch_watchdog);
 
 void nt36532_pen_set_present(struct drm_panel *panel, bool present)
 {

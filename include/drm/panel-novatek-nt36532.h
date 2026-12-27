@@ -18,6 +18,7 @@ typedef int nt36532_write_set_fn(struct mipi_dsi_device *dsi,
 bool nt36532_touch_wake_power(struct drm_panel *panel, bool hold);
 void nt36532_connector_init(struct drm_panel *panel,
 			    struct drm_connector *connector);
+void nt36532_touch_watchdog(struct drm_panel *panel);
 void nt36532_pen_set_present(struct drm_panel *panel, bool present);
 void nt36532_require_reset(struct drm_panel *panel);
 void nt36532_pre_kickoff(struct drm_panel *panel, nt36532_write_set_fn *write_set);
@@ -40,6 +41,10 @@ static inline bool nt36532_touch_wake_power(struct drm_panel *panel, bool hold)
 
 static inline void nt36532_connector_init(struct drm_panel *panel,
 					  struct drm_connector *connector)
+{
+}
+
+static inline void nt36532_touch_watchdog(struct drm_panel *panel)
 {
 }
 

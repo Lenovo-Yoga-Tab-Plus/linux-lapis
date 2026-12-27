@@ -2239,6 +2239,7 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 	struct dpu_encoder_virt *dpu_enc;
 	struct dpu_encoder_phys *phys;
 	bool needs_hw_reset = false;
+	u32 min_fps = 0;
 	unsigned int i;
 
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
@@ -2247,8 +2248,16 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 
 	/* prepare for next kickoff, may include waiting on previous kickoff */
 	DPU_ATRACE_BEGIN("enc_prepare_for_kickoff");
+	/* Sample pen and watchdog state once for both halves of bonded DSI. */
+	if (dpu_enc->disp_info.intf_type == INTF_DSI && dpu_enc->cur_master &&
+	    dpu_enc->cur_master->intf_mode == INTF_MODE_VIDEO &&
+	    drm_enc->crtc && drm_enc->crtc->state->vrr_enabled)
+		min_fps = msm_dsi_manager_get_vrr_min_fps(drm_enc,
+					&dpu_enc->cur_master->cached_mode);
+
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
 		phys = dpu_enc->phys_encs[i];
+		phys->avr_min_fps = min_fps;
 		if (phys->ops.prepare_for_kickoff)
 			phys->ops.prepare_for_kickoff(phys);
 		if (phys->enable_state == DPU_ENC_ERR_NEEDS_HW_RESET)

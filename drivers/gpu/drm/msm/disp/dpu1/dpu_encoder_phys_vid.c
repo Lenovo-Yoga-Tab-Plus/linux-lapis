@@ -340,9 +340,7 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	programmable_fetch_config(phys_enc, &timing_params);
 
 	phys_enc->timing_params = timing_params;
-	phys_enc->avr_min_fps = msm_dsi_manager_get_vrr_min_fps(
-					phys_enc->parent,
-					&phys_enc->cached_mode);
+	phys_enc->avr_min_fps = 0;
 }
 
 static bool dpu_encoder_phys_vid_needs_single_flush(
