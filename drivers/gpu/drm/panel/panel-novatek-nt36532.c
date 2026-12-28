@@ -60,6 +60,7 @@ struct nt36532 {
 	bool pen_present;
 	bool avr_fault;
 	bool avr_fault_reported;
+	u8 avr_retries;
 	struct mipi_dsi_device *dsi[2];
 	const struct panel_info *panel_info;
 	struct drm_dsc_config dsc;
@@ -400,6 +401,13 @@ powered:
 		char step[40];
 
 		ctx->prepared = true;
+		/* Unprepare can cancel the watchdog's pending modeset. Reconcile
+		 * the fault after the enabling commit releases the modeset locks.
+		 */
+		if (READ_ONCE(ctx->avr_fault)) {
+			ctx->avr_retries = 0;
+			mod_delayed_work(system_wq, &ctx->pen_work, 0);
+		}
 		ctx->programmed_index = nt36532_target_index(ctx);
 		snprintf(step, sizeof(step), "power mode 0x%02x ret=%d",
 			 power, read);
@@ -1065,7 +1073,7 @@ static int nt36532_kick_modeset(struct nt36532 *ctx)
 	bool present;
 	int ret = 0;
 
-	if (!ctx->connector || !ctx->prepared)
+	if (!ctx->connector || !READ_ONCE(ctx->prepared))
 		return 0;
 
 	dev = ctx->connector->dev;
@@ -1145,8 +1153,16 @@ static void nt36532_pen_work(struct work_struct *work)
 		drm_connector_set_vrr_capable_property(ctx->connector, false);
 		drm_kms_helper_connector_hotplug_event(ctx->connector);
 	}
-	if (ret)
-		dev_err(&ctx->dsi[0]->dev, "pen timing update failed: %d\n", ret);
+	if (ret) {
+		dev_err(&ctx->dsi[0]->dev, "panel timing update failed: %d\n", ret);
+		mutex_lock(&ctx->lock);
+		if (ctx->prepared && READ_ONCE(ctx->avr_fault) && ctx->avr_retries < 3) {
+			ctx->avr_retries++;
+			queue_delayed_work(system_wq, &ctx->pen_work,
+					   msecs_to_jiffies(100 * ctx->avr_retries));
+		}
+		mutex_unlock(&ctx->lock);
+	}
 }
 
 /*
