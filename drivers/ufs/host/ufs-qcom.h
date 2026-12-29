@@ -328,6 +328,7 @@ struct gpio_desc;
 
 struct ufs_qcom_host {
 	struct phy *generic_phy;
+	bool phy_powered;
 	struct ufs_hba *hba;
 	struct ufs_pa_layer_attr dev_req_params;
 	struct clk_bulk_data *clks;
