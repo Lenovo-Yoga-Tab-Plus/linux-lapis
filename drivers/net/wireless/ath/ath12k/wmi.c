@@ -8590,15 +8590,23 @@ static int ath12k_wmi_tlv_fw_stats_parse(struct ath12k_base *ab,
 
 	switch (tag) {
 	case WMI_TAG_STATS_EVENT:
+		if (len < sizeof(*parse->ev))
+			return -EPROTO;
 		parse->ev = ptr;
+		/* An empty RSSI response may omit the per-chain TLVs. */
+		if (le32_to_cpu(parse->ev->stats_id) & WMI_REQUEST_RSSI_PER_CHAIN_STAT) {
+			parse->stats->pdev_id = le32_to_cpu(parse->ev->pdev_id);
+			parse->stats->stats_id = WMI_REQUEST_RSSI_PER_CHAIN_STAT;
+		}
 		break;
 	case WMI_TAG_ARRAY_BYTE:
 		ret = ath12k_wmi_tlv_fw_stats_data_parse(ab, parse, ptr, len);
 		break;
 	case WMI_TAG_PER_CHAIN_RSSI_STATS:
+		if (!parse->ev || len < sizeof(*parse->rssi))
+			return -EPROTO;
 		parse->rssi = ptr;
-		if (parse->ev &&
-		    le32_to_cpu(parse->ev->stats_id) & WMI_REQUEST_RSSI_PER_CHAIN_STAT) {
+		if (le32_to_cpu(parse->ev->stats_id) & WMI_REQUEST_RSSI_PER_CHAIN_STAT) {
 			parse->rssi_num = le32_to_cpu(parse->rssi->num_per_chain_rssi);
 			parse->stats->stats_id = WMI_REQUEST_RSSI_PER_CHAIN_STAT;
 		}
@@ -8658,9 +8666,9 @@ static void ath12k_wmi_fw_stats_process(struct ath12k *ar,
 		}
 		rcu_read_unlock();
 
-		if (total_vdevs_started)
-			is_end = ((++ar->fw_stats.num_vdev_recvd) ==
-				  total_vdevs_started);
+		/* One event can carry several vdev records. */
+		ar->fw_stats.num_vdev_recvd += list_count_nodes(&stats->vdevs);
+		is_end = ar->fw_stats.num_vdev_recvd >= total_vdevs_started;
 
 		list_splice_tail_init(&stats->vdevs,
 				      &ar->fw_stats.vdevs);
