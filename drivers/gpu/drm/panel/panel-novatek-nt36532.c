@@ -621,10 +621,10 @@ static void lapis_edid_checksum(u8 *block)
 	block[EDID_LENGTH - 1] = -sum;
 }
 
-/* Stock only validates discrete DFPS. Continuous timing is a boot-only trial. */
-static bool native_vrr;
+/* Allow a boot-time opt-out for panels with unstable touch timing. */
+static bool native_vrr = true;
 module_param(native_vrr, bool, 0444);
-MODULE_PARM_DESC(native_vrr, "Trial Tianma continuous AVR on the 144 Hz page");
+MODULE_PARM_DESC(native_vrr, "Tianma 120-144 Hz continuous AVR on the 144 Hz page");
 static const struct panel_info lapis_tianma_panel_info;
 
 static bool lapis_avr_allowed(struct nt36532 *ctx)
